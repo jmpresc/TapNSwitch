@@ -68,7 +68,12 @@ async def booking_sync(
     try:
         result = await pull_account_bookings(repo, account)
     except (CheckfrontApiError, TripworksApiError, BookingFeedError) as exc:
-        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc)) from exc
+        # The booking system's own status must not look like this API's. A 503
+        # from TripWorks would otherwise tell Staff their credentials are missing.
+        detail = str(exc)
+        if exc.status_code:
+            detail = f"{detail} (booking system returned {exc.status_code})"
+        raise HTTPException(status_code=502, detail=detail) from exc
     return BookingSyncResponse(
         synced=result.synced, skipped=result.skipped, failed=result.failed, events=result.events
     )

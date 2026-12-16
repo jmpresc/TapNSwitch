@@ -75,11 +75,15 @@ def test_a_venue_types_tripworks_and_imports_todays_manifest(client, secrets_key
         return [ORDER]
 
     monkeypatch.setattr(TripworksApiClient, "list_manifest", fake_manifest)
+    monkeypatch.setattr(
+        "app.services.checkfront_events._configured_statuses",
+        lambda: {"CONF"},
+    )
     synced = client.post("/integrations/booking/sync", headers=headers)
     assert synced.status_code == 200, synced.text
     assert synced.json()["synced"] == 1
     event = synced.json()["events"][0]
-    assert event["source"] == "booking"
+    assert event["source"] == "tripworks"
     assert event["booking_system"] == "TripWorks"
     assert event["owner"] == durham["user_id"]
     assert event["players"] == ["Maria Gonzalez", "Luis Gonzalez"]
@@ -87,6 +91,9 @@ def test_a_venue_types_tripworks_and_imports_todays_manifest(client, secrets_key
 
     active = client.get("/event/checkfront/active", headers=headers, params={"date": "2026-12-01"}).json()
     assert event["event_id"] in [row["event_id"] for row in active]
+    other = _headers(client, _new_account("elsewhere"))
+    hidden = client.get("/event/checkfront/active", headers=other, params={"date": "2026-12-01"}).json()
+    assert event["event_id"] not in [row["event_id"] for row in hidden]
 
 
 def test_any_named_booking_system_imports_its_list(client, secrets_key, monkeypatch):
@@ -106,25 +113,46 @@ def test_any_named_booking_system_imports_its_list(client, secrets_key, monkeypa
     stored = next(doc for doc in _fake_mongo._get_or_create(DB_NAME, "users")._docs if doc["user_id"] == venue["user_id"])
     assert stored["booking"]["api_secret"] != "secret"
 
+    from datetime import datetime, timedelta
+
     from app.integrations.booking_feed import BookingFeedClient
+    from app.settings import get_settings
+
+    today = datetime.now(get_settings().venue_tz).replace(hour=18, minute=0, second=0, microsecond=0)
+    yesterday = today - timedelta(days=1)
 
     async def fake_list(self):
-        return [{
-            "id": "fh-1",
-            "code": "FH-100",
-            "customer_name": "Avery Lane",
-            "guests": ["Avery Lane", "Blair Lane"],
-            "item": "Yellow Lane",
-        }]
+        return [
+            {
+                "id": "fh-1",
+                "code": "FH-100",
+                "customer_name": "Avery Lane",
+                "guests": ["Avery Lane", "Blair Lane"],
+                "item": "Yellow Lane",
+                "start_time": today.isoformat(),
+            },
+            {
+                "id": "fh-old",
+                "code": "FH-OLD",
+                "customer_name": "Casey Lane",
+                "start_time": yesterday.isoformat(),
+            },
+            {"id": "fh-nodate", "code": "FH-NONE", "customer_name": "Drew Lane"},
+        ]
 
     monkeypatch.setattr(BookingFeedClient, "list_bookings", fake_list)
     synced = client.post("/integrations/booking/sync", headers=headers)
     assert synced.status_code == 200, synced.text
+    assert synced.json()["synced"] == 1
+    assert synced.json()["skipped"] == 2
     event = synced.json()["events"][0]
     assert event["source"] == "booking"
     assert event["booking_system"] == "FareHarbor"
     assert event["players"] == ["Avery Lane", "Blair Lane"]
     assert event["checkfront_booking_code"] == "FH-100"
+    counted = client.post("/account/booking/test", headers=headers)
+    assert counted.status_code == 200, counted.text
+    assert counted.json()["bookings_today"] == 1
 
     cleared = client.delete("/account/booking", headers=headers)
     assert cleared.status_code == 200
@@ -145,6 +173,139 @@ def test_typing_checkfront_still_connects_checkfront(client, secrets_key):
     assert saved.json()["webhook_key"]
     assert client.get("/integrations/checkfront/status", headers=headers).json()["configured"] is True
     assert client.get("/integrations/booking/status", headers=headers).json()["system_name"] == "Checkfront"
+
+
+def test_a_new_url_does_not_keep_the_old_secret(client, secrets_key):
+    venue = _new_account("switch-secret")
+    headers = _headers(client, venue)
+
+    def stored():
+        return next(
+            doc for doc in _fake_mongo._get_or_create(DB_NAME, "users")._docs
+            if doc["user_id"] == venue["user_id"]
+        )["booking"]
+
+    first = client.put("/account/booking", headers=headers, json={
+        "system_name": "TripWorks",
+        "api_url": "https://urbanaxesdurham.tripworks.com",
+        "api_secret": "tw_secret_key",
+    })
+    assert first.status_code == 200, first.text
+    kept = stored()["api_secret"]
+
+    same = client.put("/account/booking", headers=headers, json={
+        "system_name": "TripWorks",
+        "api_url": "https://urbanaxesdurham.tripworks.com",
+    })
+    assert same.status_code == 200, same.text
+    assert stored()["api_secret"] == kept
+
+    switched = client.put("/account/booking", headers=headers, json={
+        "system_name": "MyBooker",
+        "api_url": "https://api.mybooker.example/bookings",
+        "api_key": "new-key",
+    })
+    assert switched.status_code == 200, switched.text
+    assert "api_secret" not in stored()
+    assert stored()["api_key"] == "new-key"
+
+
+def test_only_tripworks_drops_a_trailing_rest_path(client, secrets_key):
+    venue = _new_account("rest-path")
+    headers = _headers(client, venue)
+
+    def stored_url():
+        doc = next(
+            doc for doc in _fake_mongo._get_or_create(DB_NAME, "users")._docs
+            if doc["user_id"] == venue["user_id"]
+        )
+        return doc["booking"]["api_url"]
+
+    other = client.put("/account/booking", headers=headers, json={
+        "system_name": "MyBooker",
+        "api_url": "https://api.example.com/v1/rest",
+        "api_key": "key",
+    })
+    assert other.status_code == 200, other.text
+    assert stored_url() == "https://api.example.com/v1/rest"
+
+    tripworks = client.put("/account/booking", headers=headers, json={
+        "system_name": "TripWorks",
+        "api_url": "https://urbanaxesdurham.tripworks.com/rest",
+        "api_secret": "tw_secret_key",
+    })
+    assert tripworks.status_code == 200, tripworks.text
+    assert stored_url() == "https://urbanaxesdurham.tripworks.com"
+
+
+def test_sync_reports_the_booking_system_status_as_502(client, secrets_key, monkeypatch):
+    venue = _new_account("upstream-down")
+    headers = _headers(client, venue)
+    saved = client.put("/account/booking", headers=headers, json={
+        "system_name": "TripWorks",
+        "api_url": "https://urbanaxesdurham.tripworks.com",
+        "api_secret": "tw_secret_key",
+    })
+    assert saved.status_code == 200, saved.text
+
+    from app.integrations.tripworks.client import TripworksApiClient, TripworksApiError
+
+    async def down(self, *, on_date):
+        raise TripworksApiError("TripWorks is down", status_code=503)
+
+    monkeypatch.setattr(TripworksApiClient, "list_manifest", down)
+    synced = client.post("/integrations/booking/sync", headers=headers)
+    assert synced.status_code == 502
+    assert "503" in synced.text
+    assert "TripWorks is down" in synced.text
+
+
+def test_a_private_booking_url_is_refused(monkeypatch):
+    from app.integrations.booking_feed import BookingFeedError, assert_public_https
+
+    with pytest.raises(BookingFeedError):
+        assert_public_https("https://127.0.0.1/bookings")
+    with pytest.raises(BookingFeedError):
+        assert_public_https("http://example.com/bookings")
+
+    def fake_getaddrinfo(host, *args, **kwargs):
+        address = "10.1.2.3" if host == "internal.example" else "93.184.216.34"
+        return [(2, 1, 6, "", (address, 0))]
+
+    monkeypatch.setattr("app.integrations.booking_feed.socket.getaddrinfo", fake_getaddrinfo)
+    with pytest.raises(BookingFeedError):
+        assert_public_https("https://internal.example/bookings")
+    assert_public_https("https://example.com/bookings")
+
+
+@pytest.mark.asyncio
+async def test_a_redirect_to_a_private_host_is_not_followed(monkeypatch):
+    import httpx
+
+    from app.integrations.booking_feed import BookingFeedError, _get_public
+
+    def fake_getaddrinfo(host, *args, **kwargs):
+        address = "127.0.0.1" if host == "127.0.0.1" else "93.184.216.34"
+        return [(2, 1, 6, "", (address, 0))]
+
+    monkeypatch.setattr("app.integrations.booking_feed.socket.getaddrinfo", fake_getaddrinfo)
+
+    class Client:
+        def __init__(self):
+            self.urls: list[str] = []
+
+        async def get(self, url, **kwargs):
+            self.urls.append(url)
+            return httpx.Response(
+                302,
+                headers={"location": "https://127.0.0.1/hidden"},
+                request=httpx.Request("GET", url),
+            )
+
+    feed = Client()
+    with pytest.raises(BookingFeedError):
+        await _get_public(feed, "https://example.com/bookings")
+    assert feed.urls == ["https://example.com/bookings"]
 
 
 def test_booking_filter_matches_tripworks_events():

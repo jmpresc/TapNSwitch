@@ -54,7 +54,7 @@ async def pull_tripworks_bookings(
                 repo,
                 booking,
                 account.owner if account else None,
-                source="booking",
+                source="tripworks",
                 booking_system=(account.system_name if account else None) or "TripWorks",
             )
         except Exception:

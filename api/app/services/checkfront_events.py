@@ -69,7 +69,9 @@ async def sync_checkfront_booking(
         logger.info("Skipping Checkfront booking %s: placeholder item", booking.code)
         return None
 
-    if booking.status and booking.status not in _configured_statuses():
+    # Only Checkfront uses CHECKFRONT_ACCEPT_STATUSES. Other systems already
+    # drop cancelled rows, and a list that leaves out PAID must not skip them.
+    if source == "checkfront" and booking.status and booking.status not in _configured_statuses():
         logger.info("Skipping Checkfront booking %s: status %s", booking.code, booking.status)
         return None
 

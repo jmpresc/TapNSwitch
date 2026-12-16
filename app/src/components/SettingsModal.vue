@@ -66,7 +66,7 @@
     }, 'Failed to change the password.')
   }
 
-  // Booking system. Checkfront and TripWorks import groups; any other name is kept.
+  // Booking system. Checkfront and TripWorks import Events; any other name is kept.
   const booking = ref<BookingSettings | null>(null)
   const systemName = ref('')
   const cfUrl = ref('')
@@ -318,8 +318,8 @@
 
           <section class="section">
             <h3 class="section-title">Booking system</h3>
-            <p class="hint">Bookings from this venue's system become groups. Type the system this venue uses, then its API details. Leave the name blank if the venue doesn't use one.</p>
-            <p v-if="booking?.from_env && kind() === 'checkfront'" class="hint warn">Using the server's saved settings. Saving here replaces them for this venue.</p>
+            <p class="hint">Bookings from this Venue's system become Events. Type the system this Venue uses, then its API details. Leave the name blank if the Venue doesn't use one.</p>
+            <p v-if="booking?.from_env && kind() === 'checkfront'" class="hint warn">Using the server's saved settings. Saving here replaces them for this Venue.</p>
             <p v-if="booking?.unreadable" class="hint warn">The stored API secret can't be read any more. Enter it again.</p>
             <label class="modal-label" for="bk-system">Booking system</label>
             <input id="bk-system" class="modal-input" v-model="systemName" placeholder="Name of the booking system" maxlength="80" autocomplete="off" :disabled="busy" />

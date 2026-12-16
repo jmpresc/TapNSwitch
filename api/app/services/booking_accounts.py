@@ -146,9 +146,11 @@ def _field_keys(raw: str) -> list[str]:
     return [key.strip() for key in (raw or "").split(",") if key.strip()]
 
 
-def _https_url(raw: str) -> str:
+def _https_url(raw: str, *, strip_rest: bool = False) -> str:
     api_url = (raw or "").strip().rstrip("/")
-    if api_url.endswith("/rest"):
+    # TripWorks serves its API under /rest on the Venue host. Other systems
+    # may use a path that ends in /rest, so only TripWorks loses that suffix.
+    if strip_rest and api_url.endswith("/rest"):
         api_url = api_url[: -len("/rest")]
     if api_url and not api_url.startswith("https://"):
         raise ConflictError("The booking API URL must start with https://")
@@ -182,7 +184,7 @@ async def save(mongo_client: MongoClient, user_id: str, fields: dict) -> dict:
     """Store the system name and its API details. A blank secret keeps the stored one."""
     slug, label = resolve_system(fields.get("system_name") or "")
     if not slug:
-        raise ConflictError("Enter the booking system this venue uses")
+        raise ConflictError("Enter the booking system this Venue uses")
     repo = UserRepository(mongo_client)
     doc = await repo.get_user_doc(user_id)
     if doc is None:
@@ -194,9 +196,16 @@ async def save(mongo_client: MongoClient, user_id: str, fields: dict) -> dict:
         return created
 
     stored = dict(doc.get("booking") or {})
+    api_url = _https_url(fields.get("api_url") or "", strip_rest=slug == "tripworks")
+    # A new system or host must not keep the previous secret. A blank secret
+    # only means "keep it" when the Venue is editing the same connection.
+    changed = stored.get("system") != slug or (stored.get("api_url") or "") != api_url
+    if changed:
+        stored.pop("api_key", None)
+        stored.pop("api_secret", None)
     stored["system"] = slug
     stored["system_name"] = label
-    stored["api_url"] = _https_url(fields.get("api_url") or "")
+    stored["api_url"] = api_url
     stored["player_field_keys"] = _field_keys(fields.get("player_field_keys") or "")
     token = (fields.get("api_secret") or "").strip()
     if slug == "tripworks":
@@ -206,7 +215,9 @@ async def save(mongo_client: MongoClient, user_id: str, fields: dict) -> dict:
         stored["api_key"] = ""
         stored.pop("webhook_key", None)
     else:
-        stored["api_key"] = (fields.get("api_key") or "").strip()
+        new_key = (fields.get("api_key") or "").strip()
+        if changed or new_key:
+            stored["api_key"] = new_key
         if token:
             stored["api_secret"] = encrypt(token)
     await repo.update_fields(user_id, {"booking": stored}, unset=("checkfront",))
@@ -221,7 +232,7 @@ async def clear(mongo_client: MongoClient, user_id: str) -> None:
 
 
 async def test_connection(mongo_client: MongoClient, user_id: str) -> int:
-    """How many of today's groups the stored credentials can see."""
+    """How many of today's Bookings the stored credentials can see."""
     account = await account_for(mongo_client, user_id)
     if account is None or account.system == "":
         raise ConflictError("No booking system is set for this Venue")
@@ -238,9 +249,19 @@ async def test_connection(mongo_client: MongoClient, user_id: str) -> int:
             raise ConflictError(f"No {account.system_name} API credentials stored")  # glossary-ok
         return len(await client.list_manifest(on_date=venue_today()))
 
-    from app.integrations.booking_feed import BookingFeedClient
+    from datetime import date
+
+    from app.integrations.booking_feed import BookingFeedClient, row_to_booking
+    from app.services.booking_pull import on_venue_day
+    from app.services.tripworks_pull import venue_today
 
     feed = BookingFeedClient.from_account(account)
     if feed is None:
         raise ConflictError(f"No {account.system_name} API credentials stored")  # glossary-ok
-    return len(await feed.list_bookings())
+    day = date.fromisoformat(venue_today())
+    count = 0
+    for row in await feed.list_bookings():
+        booking = row_to_booking(row, account.player_field_keys)
+        if booking is not None and on_venue_day(booking, day):
+            count += 1
+    return count
