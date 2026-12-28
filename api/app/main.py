@@ -3,23 +3,27 @@
 import asyncio
 import os
 import re
+import secrets
 import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from prometheus_fastapi_instrumentator import Instrumentator
 
+from app.admin_origin import admin_origin_middleware
 from app.bootstrap.dev_seed import seed_dev_events
 from app.bootstrap.initial_admin import ensure_initial_admin
 from app.bootstrap.migrate_owners import migrate_owners
 from app.bootstrap.migrate_tie_breakers import migrate_tie_breaker_rounds
+from app.bootstrap.production_check import check_production_settings
 from app.bootstrap.remove_twin_rounds import remove_twin_rounds
 from app.db.indexes import ensure_indexes
-from app.db.mongo import MongoClient
+from app.db.mongo import DB_NAME, MongoClient
 from app.db.redis import RedisClient
 from app.logger import get_logger, request_id_var
 from app.repositories.event_repository import EventRepository
@@ -35,7 +39,6 @@ from app.routes.errors import domain_error_handler
 from app.routes.event import router as event_router
 from app.routes.lane import router as lane_router
 from app.routes.match import router as match_router
-from app.routes.player import router as player_router
 from app.routes.round import router as round_router
 from app.routes.throw import router as throw_router
 from app.services.booking_accounts import pollable_accounts
@@ -57,8 +60,6 @@ async def _checkfront_sync_loop(mongo_client: MongoClient) -> None:
             interval,
         )
         return
-    if get_settings().checkfront_api_configured and not get_settings().checkfront_owner:
-        logger.warning("CHECKFRONT_API_* is set but CHECKFRONT_OWNER is not; those credentials are unused")
 
     logger.info("Checkfront background sync enabled every %s seconds", interval)
 
@@ -79,17 +80,21 @@ async def _checkfront_sync_loop(mongo_client: MongoClient) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("Starting up")
+    # Before anything reaches a database
+    check_production_settings(get_settings())
     client = MongoClient()
     app.state.mongo_client = client
     redis = RedisClient()
     app.state.redis_client = redis
+    # Plain-text sign-up tokens from before Invites
+    await client.drop_collection(DB_NAME, "registration_tokens")
     # Before the indexes: twin Rounds would keep the unique Round index from being built
     await remove_twin_rounds(client)
     await ensure_indexes(client)
     await ensure_initial_admin(client)
     await migrate_owners(client)
     await migrate_tie_breaker_rounds(client)
-    # ENV=development only: fresh mock events for the initial admin
+    # Development only: fresh mock events for the initial admin
     try:
         await seed_dev_events(client)
     except Exception:
@@ -115,6 +120,8 @@ app = FastAPI(
     title=f"{_settings.app_name} {int(time.time())}",
     docs_url=None if _is_production else "/",
     redoc_url=None if _is_production else "/redoc",
+    # The list of every endpoint, which the docs pages are built from
+    openapi_url=None if _is_production else "/openapi.json",
     version="1",
     contact={
         "email": "contact@yeetbox.net",
@@ -131,18 +138,35 @@ app = FastAPI(
     }
 )
 
-_cors_origins = _settings.cors_origin_list
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_cors_origins or ["*"],
+    allow_origins=_settings.allowed_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 app.mount("/static", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "static")), name="static")
 
-Instrumentator().instrument(app).expose(app, include_in_schema=False)
+_metrics_bearer = HTTPBearer(auto_error=False)
+
+
+def _require_metrics_token(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_metrics_bearer),
+) -> None:
+    given = credentials.credentials if credentials else ""
+    if not secrets.compare_digest(given.encode(), _settings.metrics_token.encode()):
+        raise HTTPException(status_code=401, detail="Metrics token required", headers={"WWW-Authenticate": "Bearer"})
+
+
+# Off unless a token is set: metrics name every route
+if _settings.metrics_token:
+    Instrumentator().instrument(app).expose(
+        app, include_in_schema=False, dependencies=[Depends(_require_metrics_token)],
+    )
+
+
+# Before the two below, so that a refusal gets their headers too
+app.middleware("http")(admin_origin_middleware)
 
 
 @app.middleware("http")
@@ -192,7 +216,6 @@ app.include_router(throw_router)
 app.include_router(round_router)
 app.include_router(match_router)
 app.include_router(event_router)
-app.include_router(player_router)
 app.include_router(checkfront_router)
 app.include_router(booking_router)
 app.include_router(lane_router)

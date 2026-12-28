@@ -1,27 +1,73 @@
 # Deploying
 
-    cp .env.example .env        # edit secrets
+    cp .env.example .env        # fill in the secrets and APP_URL
     docker compose up -d --build
 
 The frontend is served on port 8000 and the API on 8001. Set `FRONTEND_PORT`,
 `API_PORT` and `API_URL` in `.env` to change them. Data lives in the
 `deploy_mongo_data` and `deploy_redis_data` volumes.
 
+## Production
+
+The stack runs as production unless `.env` says `ENV=development`; any other
+name counts as production too. In production the API refuses to start, and logs
+which settings to fix, while:
+
+- `MONGO_PASSWORD`, `REDIS_PASSWORD`, `INITIAL_ADMIN_PASSWORD` or `SECRETS_KEY`
+  is empty or the `changeme` that `.env.example` used to ship.
+  `.env.example` says how to generate each one.
+- `APP_URL` and `CORS_ORIGINS` are both empty. Browsers may call the API only
+  from the origins in `CORS_ORIGINS`, or from `APP_URL` when that is empty. A
+  wildcard is refused.
+
+Production must sit behind HTTPS. The stock compose file serves plain HTTP, so
+put a TLS proxy in front of both the app and the API, and set `APP_URL` and
+`API_URL` to their `https://` addresses. The API sends HSTS, and the admin
+panel's cookie only travels over HTTPS.
+
+The proxy must pass the `Host` header through unchanged, with the port when it
+isn't 443 (nginx: `proxy_set_header Host $http_host;`). The admin panel only
+accepts changes, sign-in included, sent from its own address, which is
+`https://` plus that `Host`; from anywhere else, plain `http://` included, they
+get a 403. The API logs both addresses when it refuses one.
+
+Set `TRUSTED_PROXIES` to that proxy's address, as an IP or CIDR (comma-separated
+when there are several). Rate limits then count each client by the address the
+proxy adds to `X-Forwarded-For`. While it is empty the header is ignored, and
+everyone behind the proxy shares one limit. List the address the API sees: a
+proxy running on the Docker host itself usually arrives as the gateway of the
+compose network (`docker network inspect deploy_default`). List only proxies,
+and let clients reach the API only through them: a listed address can claim to
+be any client.
+
+Prometheus metrics are off by default. Set `METRICS_TOKEN` to serve them at the
+API's `/metrics`, and have your monitoring send
+`Authorization: Bearer <METRICS_TOKEN>`.
+
+An install that still uses `changeme` needs more than a new `.env`: Mongo and
+the first Admin keep the password they were created with. Change the Mongo
+user's password in `mongosh` (`db.changeUserPassword`) and the Admin's in the
+admin panel, then put the new values in `.env` and restart.
+
+## Events and Venues
+
 Everyday groups and tournaments run in the same deployment; a tournament is an
 event type chosen when the event is created.
+
+To let someone join, use **create Invite** in the admin panel and send them the
+link. It works once, expires in 7 days, and stops working if you lose admin
+access.
 
 Each user is a venue account with its own floor, Checkfront credentials and
 lane TV links, all managed on the user's page in the admin panel. Set
 `SECRETS_KEY` (a Fernet key) before saving Checkfront credentials, and
-`APP_URL` so the panel shows full TV links. An existing single-venue setup
-with `CHECKFRONT_API_*` in `.env` keeps working once `CHECKFRONT_OWNER` names
-the account those credentials (and its earlier imported events) belong to.
+`APP_URL` so the panel shows full TV and Invite links. Checkfront credentials are never
+read from `.env`: each Venue enters its own in Settings and points Checkfront
+at its own webhook URL.
 
 On first start after this change the API rewrites event owners from user
-names to user ids (accounts can then be renamed). Set `CHECKFRONT_OWNER`
-before that start so earlier Checkfront imports land on the right account;
-the migration is safe to run again if you set it later. Each account edits
-its arenas, lanes and lane TV timeout under Settings in the app.
+names to user ids (Users can then be renamed). Each User edits its
+arenas, lanes and lane TV timeout under Settings in the app.
 
 ## Backups
 

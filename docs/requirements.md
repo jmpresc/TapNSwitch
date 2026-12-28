@@ -10,7 +10,9 @@ This app should be written with IPad's in mind.
 
 ## Admin
 
-In development (ENV=development), the API recreates mock events for the initial admin on every start. On IATF: Round Robin events of 3 and 10 Players, and Swiss tournaments of 5 (2 Swiss Rounds, 2-round matches) and 25 (5 Swiss Rounds, 3-round matches), both with the top 8 to the Bracket. On Urban: a Round Robin event of 4 Players ("Mock Urban Party") and a Swiss tournament of 7 (3 Swiss Rounds, 2-round matches, a Ghost Match each Swiss Round, top 4 to the Bracket: "Mock Urban Cup"). Names are random.
+In development (`ENV` is `development` or unset; the stock deploy sets `production`), the API recreates mock events for the initial admin on every start. On IATF: Round Robin events of 3 and 10 Players, and Swiss tournaments of 5 (2 Swiss Rounds, 2-round matches) and 25 (5 Swiss Rounds, 3-round matches), both with the top 8 to the Bracket. On Urban: a Round Robin event of 4 Players ("Mock Urban Party") and a Swiss tournament of 7 (3 Swiss Rounds, 2-round matches, a Ghost Match each Swiss Round, top 4 to the Bracket: "Mock Urban Cup"). Names are random.
+
+In production, the API refuses to start while the initial Admin password, the Mongo or Redis password or the secrets key is empty or an example value, or while no web origin is allowed to call it. Only the configured origins (the app's own by default) can call it from a browser. `/metrics` is off unless a metrics token is set, and then requires it.
 
 A User is an account that signs in, not a Player (users != players).
   - A Venue is a User on a paid plan (e.g. Baltimore, Durham). Only Venues get a Floor (Arenas, Lanes and Lane TV links) and a booking system. (Paid plans are not built yet; today every User gets a Floor.)
@@ -19,14 +21,22 @@ A User is an account that signs in, not a Player (users != players).
   - Events are locked to their User: no other User can see or change them, their matches, rounds or throws. Only Lane TVs and Boards are public.
   - Each Venue creates and removes its own Arenas and Lanes under Settings in the app, and sets its Lane TV timeout there.
   - Each Venue sets its own booking system credentials under Settings in the app (an admin can also set them in the admin panel).
+    - The API key and secret are encrypted at rest and write-only: Settings and the admin panel only show whether each is set. Leaving one blank keeps it; changing the system or the API URL removes both, so they are never sent to a URL they weren't entered for.
+    - Every booking system's API URL must be https on a public address, on any domain. It is checked on save, on Test Connection and on every Sync request.
   - Each User sets a default Ruleset (IATF or Urban) in the Scoring section of Settings. It is stored on the server, so every Client signed in to that User shares it; IATF when unset. The new event form, a new Casual Match's Match Settings and Events created from Bookings start on it. Changing it never changes an existing Event or Match.
   - The admin panel can set a User's password, venue name, admin access, disabled state, booking system credentials, sign them out everywhere, and list/copy/regenerate their Lane TV links.
+  - Revoking a User's admin access, disabling or deleting them, or signing them out everywhere ends their app and admin panel sessions on their next request.
+  - Changes in the admin panel, signing in included, are refused unless they come from the admin panel's own address, so another website can't act as a signed-in Admin.
+  - Deleting a User removes everything they own: their Events with those Events' Matches, Rounds, Throws and Tie Breaker attempts, their Casual Matches, their Floor and their Lane TV links. An Admin can't delete their own User.
+  - People join through an Invite: an Admin creates one in the admin panel and sends its link, which opens a screen in the app to create a User. An Invite works once, expires after 7 days, and stops working if the Admin who created it loses admin access, is disabled, or no longer exists. The link is shown only when it is created. An Invite that no longer works, or is unknown, is refused, with a message to ask for a new one; a failed try, such as a taken username, doesn't use it up.
   - One User can be signed in on many Clients (iPads, phones, computers) at once; each Client has its own client_id.
 
 When a user puts in the wrong password and the API returns a 401, notify them of the password being wrong.
+Signing in is limited to 10 attempts a minute per IP address, in the app and in the admin panel each, and to 10 a minute per username across both. An unknown username is limited the same way, so the limit doesn't show which usernames exist. Behind a proxy, the address is the client's own only when the deploy lists that proxy as trusted; otherwise forwarding headers are ignored.
 When a user is successfully logged in, remove the login and register buttons and replace it with the users name.
 When a user logs in their token is valid for a week.  
 If a users token is older than 12 hours, refresh the token without prompting the user.
+A refresh replaces that Client's token: the old one stops working 60 seconds later, so a lost reply doesn't sign the Client out. Other Clients keep their own tokens.
 When a user is logged in, show the events button, allowing them to create events.
   - On the left of the username, and you show the client ID?
 Any event, throw, match is only stored in mongodb for a year.  

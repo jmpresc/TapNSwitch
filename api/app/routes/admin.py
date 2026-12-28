@@ -1,7 +1,6 @@
 import base64
 import binascii
 import functools
-import hashlib
 import secrets
 import string
 from datetime import datetime
@@ -13,11 +12,17 @@ from pydantic import BaseModel, Field
 from app.db.mongo import DB_NAME
 from app.db.redis import RedisClient
 from app.dependencies import (
+    ADMIN_TOKEN_PREFIX,
+    TooManyRequests,
     create_access_token,
+    forget_token,
     get_mongo_client,
     get_redis_client,
-    resolve_subject,
+    limit_sign_ins,
+    rate_limit,
     revoke_user_tokens,
+    token_user,
+    verify_sign_in,
 )
 from app.integrations.booking_feed import BookingFeedError
 from app.integrations.checkfront.client import CheckfrontApiError
@@ -26,14 +31,13 @@ from app.logger import get_logger
 from app.models.event import EventCreate
 from app.models.floor import AccountUpdate, BookingSettings
 from app.models.match import MatchCreate
-from app.models.player import PlayerCreate
 from app.models.round import RoundCreate
 from app.models.ruleset import DEFAULT_RULESET
 from app.models.throw import ThrowSubmit
 from app.models.user import UserDelete
 from app.repositories.event_repository import EventRepository
+from app.repositories.invite_repository import INVITE_LIFETIME, InviteRepository
 from app.repositories.match_repository import MatchRepository
-from app.repositories.player_repository import PlayerRepository
 from app.repositories.round_repository import RoundRepository
 from app.repositories.throw_repository import ThrowRepository
 from app.repositories.user_repository import UserRepository
@@ -48,16 +52,16 @@ from app.templates import templates
 logger = get_logger(__name__)
 
 _COOKIE_NAME = "admin_session"
-_ADMIN_TOKEN_PREFIX = "auth:admin_token"
 
 
 async def _get_admin_user(request: Request, redis_client: RedisClient, mongo_client) -> str | None:
-    """The signed-in admin's user id."""
+    """The signed-in Admin's user id. The User is looked up on every request, so
+    one who is demoted, disabled or gone is out of the admin panel at once."""
     token = request.cookies.get(_COOKIE_NAME)
     if not token:
         return None
-    stored = await redis_client.get(f"{_ADMIN_TOKEN_PREFIX}:{hashlib.sha256(token.encode()).hexdigest()}")
-    return await resolve_subject(stored, mongo_client) if stored else None
+    user = await token_user(token, redis_client, mongo_client, key_prefix=ADMIN_TOKEN_PREFIX)
+    return user["user_id"] if user and user.get("is_admin") else None
 
 
 class AdminLoginRequired(Exception):
@@ -113,6 +117,15 @@ async def get_login(request: Request):
     return templates.TemplateResponse(request=request, name="admin/login.html")
 
 
+def _login_error(request: Request, error: str, status_code: int = 200):
+    return templates.TemplateResponse(
+        request=request, name="admin/login.html", context={"error": error}, status_code=status_code,
+    )
+
+
+_sign_in_ip_limit = rate_limit(10, 60)
+
+
 @login_router.post("/login")
 async def post_login(
     request: Request,
@@ -121,33 +134,35 @@ async def post_login(
     redis_client: RedisClient = Depends(get_redis_client),
 ):
     try:
+        await _sign_in_ip_limit(request)
+        return await _sign_in(request, credentials, mongo_client, redis_client)
+    except TooManyRequests:
+        # The form was posted by a browser, so answer with the page, not JSON
+        return _login_error(request, "Too many sign-in attempts. Wait a minute and try again.", 429)
+
+
+async def _sign_in(request: Request, credentials: str, mongo_client, redis_client: RedisClient):
+    try:
         decoded = base64.b64decode(credentials).decode("utf-8")
     except (binascii.Error, UnicodeDecodeError):
-        return templates.TemplateResponse(
-            request=request, name="admin/login.html", context={"error": "Invalid credentials"}
-        )
+        return _login_error(request, "Invalid credentials")
 
     if ":" not in decoded:
-        return templates.TemplateResponse(
-            request=request, name="admin/login.html", context={"error": "Invalid credentials"}
-        )
+        return _login_error(request, "Invalid credentials")
 
     username, password = decoded.split(":", 1)
-    repo = UserRepository(mongo_client)
-    user_id = await repo.verify_user_id(username, password)
-    if not user_id:
+    await limit_sign_ins(username, redis_client)
+    signed_in = await verify_sign_in(username, password, mongo_client, redis_client)
+    if not signed_in:
         logger.warning("Failed admin login attempt")
-        return templates.TemplateResponse(
-            request=request, name="admin/login.html", context={"error": "Invalid username or password"}
-        )
+        return _login_error(request, "Invalid username or password")
 
-    if not await repo.is_admin(username):
+    user_id, epoch = signed_in
+    if not await UserRepository(mongo_client).is_active_admin(user_id):
         logger.warning("Non-admin user attempted admin login: %s", username)
-        return templates.TemplateResponse(
-            request=request, name="admin/login.html", context={"error": "Invalid username or password"}
-        )
+        return _login_error(request, "Invalid username or password")
 
-    token = await create_access_token(subject=user_id, redis_client=redis_client, expires_seconds=3600, key_prefix=_ADMIN_TOKEN_PREFIX)
+    token = await create_access_token(user_id, epoch, redis_client, expires_seconds=3600, key_prefix=ADMIN_TOKEN_PREFIX)
     logger.info("Admin login successful for %s", username)
     response = RedirectResponse(url="/admin/", status_code=302)
     response.set_cookie(_COOKIE_NAME, token, httponly=True, samesite="strict", secure=True)
@@ -158,7 +173,7 @@ async def post_login(
 async def get_logout(request: Request, redis_client: RedisClient = Depends(get_redis_client)):
     token = request.cookies.get(_COOKIE_NAME)
     if token:
-        await redis_client.delete(f"{_ADMIN_TOKEN_PREFIX}:{hashlib.sha256(token.encode()).hexdigest()}")
+        await forget_token(token, redis_client, key_prefix=ADMIN_TOKEN_PREFIX)
     response = RedirectResponse(url="/admin/login", status_code=302)
     response.delete_cookie(_COOKIE_NAME)
     return response
@@ -175,7 +190,6 @@ _COLLECTION_ID_FIELD = {
     "rounds": "round_id",
     "throws": "throw_id",
     "users": "user_id",
-    "players": "player_id",
 }
 
 
@@ -184,7 +198,6 @@ _PATCH_ALLOWLIST: dict[str, set[str]] = {
     "matches": {"event_id", "player_1_id", "player_2_id", "sequence", "is_locked", "locked_by", "locked_at", "is_finished", "finished_at"},
     "rounds":  {"match_id", "player_1_id", "player_2_id", "sequence", "is_locked", "locked_by", "locked_at"},
     "throws":  {"match_id", "round_id", "player_id", "event_id", "venue_id", "points", "clutch_called", "is_premier", "is_drop", "timestamp"},
-    "players": {"player_name", "user_id"},
     # user_name is not editable: events and lanes belong to it
     # Events, floors and tokens refer to users by id, so the name can change
     "users":   {"user_name", "email", "venue_name"},
@@ -195,8 +208,6 @@ _REPO_DELETE = {
     "matches": lambda mc: functools.partial(cascade.delete_match, mc),
     "rounds":  lambda mc: RoundRepository(mc).delete_round,
     "throws":  lambda mc: ThrowRepository(mc).delete_throw,
-    "players": lambda mc: PlayerRepository(mc).delete_player,
-    "users":   lambda mc: functools.partial(_delete_user, mc),
 }
 
 
@@ -239,6 +250,29 @@ async def post_create_user(
         )
 
     return RedirectResponse(url="/admin/", status_code=302)
+
+
+@router.get("/invites/create")
+async def get_create_invite(request: Request, _: str = Depends(require_admin_page)):
+    return templates.TemplateResponse(
+        request=request, name="admin/create_invite.html", context={"lifetime_days": INVITE_LIFETIME.days},
+    )
+
+
+@router.post("/invites/create")
+async def post_create_invite(
+    request: Request,
+    admin_user: str = Depends(require_admin_page),
+    mongo_client=Depends(get_mongo_client),
+):
+    """Create an Invite and show its link, the only time it can be seen."""
+    token = await InviteRepository(mongo_client).create(admin_user)
+    return templates.TemplateResponse(
+        request=request,
+        name="admin/create_invite.html",
+        context={"lifetime_days": INVITE_LIFETIME.days, "invite_url": _app_link(f"/invite/{token}")},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/events/create")
@@ -320,19 +354,6 @@ async def admin_create_throw(
     return JSONResponse(status_code=500, content={"detail": "Failed to submit throw"})
 
 
-@router.post("/create/player")
-async def admin_create_player(
-    body: PlayerCreate,
-    _: str = Depends(require_admin_api),
-    mongo_client=Depends(get_mongo_client),
-):
-    try:
-        player = await PlayerRepository(mongo_client).create_player(body)
-    except ValueError as e:
-        return JSONResponse(status_code=400, content={"detail": str(e)})
-    return JSONResponse(status_code=200, content={"player_id": player.player_id})
-
-
 @router.patch("/{collection}/{doc_id}")
 async def patch_admin_doc(
     request: Request,
@@ -380,19 +401,20 @@ async def patch_admin_doc(
 async def delete_admin_doc(
     collection: str,
     doc_id: str,
-    _: str = Depends(require_admin_api),
+    admin_user: str = Depends(require_admin_api),
     mongo_client=Depends(get_mongo_client),
+    redis_client: RedisClient = Depends(get_redis_client),
 ):
+    if collection == "users":
+        if doc_id == admin_user:
+            raise HTTPException(status_code=409, detail="You cannot delete your own User")
+        if not await _delete_user(mongo_client, redis_client, doc_id):
+            return JSONResponse(status_code=404, content={"detail": "User not found"})
+        return
     if collection not in _REPO_DELETE:
         return JSONResponse(status_code=404, content={"detail": "Unknown collection"})
 
-    delete_fn = _REPO_DELETE[collection](mongo_client)
-
-    if collection == "users":
-        user_doc = await UserRepository(mongo_client).get_user_doc(doc_id)
-        if not user_doc:
-            return JSONResponse(status_code=404, content={"detail": "User not found"})
-    deleted = await delete_fn(doc_id)
+    deleted = await _REPO_DELETE[collection](mongo_client)(doc_id)
 
     if not deleted:
         return JSONResponse(status_code=404, content={"detail": "Document not found"})
@@ -416,8 +438,8 @@ async def get_admin_detail(
 
     id_field = _COLLECTION_ID_FIELD[collection]
     db_collection = await mongo_client.get_collection(DB_NAME, collection)
-    # Checkfront secrets are summarised by the user controls, never shown raw
-    exclude = {"_id": 0, "password_hash": 0, "checkfront": 0} if collection == "users" else {"_id": 0}
+    # Booking credentials are summarised by the user controls, never shown raw
+    exclude = {"_id": 0, "password_hash": 0, "checkfront": 0, "booking": 0} if collection == "users" else {"_id": 0}
     doc = await db_collection.find_one({id_field: doc_id}, exclude)
 
     if not doc:
@@ -440,13 +462,20 @@ async def get_admin_detail(
 # User (venue account) controls
 # ---------------------------------------------------------------------------
 
-async def _delete_user(mongo_client, user_id: str) -> bool:
+async def _delete_user(mongo_client, redis_client: RedisClient, user_id: str) -> bool:
+    """Delete a User with everything they own. False if the User is unknown.
+
+    They are locked out first and go last: nothing new can be made meanwhile,
+    and if a step fails the User is still there to delete again."""
     repo = UserRepository(mongo_client)
     doc = await repo.get_user_doc(user_id)
-    if not doc or not await repo.delete_user(UserDelete(user_id=user_id, user_name=doc["user_name"], email=doc.get("email") or "")):
+    if not doc:
         return False
+    await repo.update_fields(user_id, {"disabled": True})
+    await revoke_user_tokens(user_id, redis_client)
+    await cascade.delete_owned_by(mongo_client, user_id)
     await delete_floor(mongo_client, user_id)
-    return True
+    return await repo.delete_user(UserDelete(user_id=user_id, user_name=doc["user_name"], email=doc.get("email") or ""))
 
 
 def _app_link(path: str) -> str:
@@ -541,7 +570,8 @@ async def admin_set_flags(
     fields = {k: v for k, v in body.model_dump().items() if v is not None}
     if fields:
         await repo.update_fields(user_id, fields)
-    if body.disabled:
+    # Also on losing admin, so making them an Admin again can't revive an old admin session
+    if body.disabled or (doc.get("is_admin") and body.is_admin is False):
         await revoke_user_tokens(user_id, redis_client)
     logger.info("Admin %s set %s on %s", admin_user, fields, doc["user_name"])
     return {"ok": True}
@@ -578,7 +608,7 @@ async def admin_set_checkfront(
     _: str = Depends(require_admin_api),
     mongo_client=Depends(get_mongo_client),
 ):
-    """Store the venue's Checkfront credentials. A blank secret keeps the
+    """Store the venue's Checkfront credentials. A blank key or secret keeps the
     stored one. A webhook key is generated the first time (or on request) and
     returned once."""
     return await checkfront_accounts.save(mongo_client, user_id, body.model_dump())

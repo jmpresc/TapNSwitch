@@ -1,19 +1,15 @@
 """A venue types its booking system. Checkfront and TripWorks import; other names are kept."""
+import httpx
 import pytest
 from cryptography.fernet import Fernet
 
 from app.db.mongo import DB_NAME
 from app.integrations.tripworks.manifest import manifest_order_to_booking
-from app.tests.conftest import _fake_mongo, _fake_redis
+from app.tests.conftest import _fake_mongo
 from app.tests.fakes import _matches_filter
-from app.tests.helpers import account_headers, new_account
+from app.tests.helpers import account_headers, admin_cookies, new_account
 
-
-@pytest.fixture(autouse=True)
-def _no_rate_limits():
-    """These tests sign in a lot; the per-minute limits are tested elsewhere."""
-    for key in [k for k in _fake_redis._counters if k.startswith("rate_limit:")]:
-        del _fake_redis._counters[key]
+pytestmark = pytest.mark.usefixtures("no_rate_limits")
 
 
 @pytest.fixture
@@ -215,7 +211,7 @@ def test_a_new_url_does_not_keep_the_old_secret(client, secrets_key):
     })
     assert switched.status_code == 200, switched.text
     assert "api_secret" not in stored()
-    assert stored()["api_key"] == "new-key"
+    assert switched.json()["has_api_key"] is True
 
 
 def test_only_tripworks_drops_a_trailing_rest_path(client, secrets_key):
@@ -268,56 +264,311 @@ def test_sync_reports_the_booking_system_status_as_502(client, secrets_key, monk
     assert "TripWorks is down" in synced.text
 
 
-def test_a_private_booking_url_is_refused(monkeypatch):
-    from app.integrations.booking_feed import BookingFeedError, assert_public_https
-
-    with pytest.raises(BookingFeedError):
-        assert_public_https("https://127.0.0.1/bookings")
-    with pytest.raises(BookingFeedError):
-        assert_public_https("http://example.com/bookings")
-
-    def fake_getaddrinfo(host, *args, **kwargs):
-        address = "10.1.2.3" if host == "internal.example" else "93.184.216.34"
-        return [(2, 1, 6, "", (address, 0))]
-
-    monkeypatch.setattr("app.integrations.booking_feed.socket.getaddrinfo", fake_getaddrinfo)
-    with pytest.raises(BookingFeedError):
-        assert_public_https("https://internal.example/bookings")
-    assert_public_https("https://example.com/bookings")
-
-
-@pytest.mark.asyncio
-async def test_a_redirect_to_a_private_host_is_not_followed(monkeypatch):
-    import httpx
-
-    from app.integrations.booking_feed import BookingFeedError, _get_public
-
-    def fake_getaddrinfo(host, *args, **kwargs):
-        address = "127.0.0.1" if host == "127.0.0.1" else "93.184.216.34"
-        return [(2, 1, 6, "", (address, 0))]
-
-    monkeypatch.setattr("app.integrations.booking_feed.socket.getaddrinfo", fake_getaddrinfo)
-
-    class Client:
-        def __init__(self):
-            self.urls: list[str] = []
-
-        async def get(self, url, **kwargs):
-            self.urls.append(url)
-            return httpx.Response(
-                302,
-                headers={"location": "https://127.0.0.1/hidden"},
-                request=httpx.Request("GET", url),
-            )
-
-    feed = Client()
-    with pytest.raises(BookingFeedError):
-        await _get_public(feed, "https://example.com/bookings")
-    assert feed.urls == ["https://example.com/bookings"]
-
-
 def test_booking_filter_matches_tripworks_events():
     assert _matches_filter(
         {"source": "tripworks", "is_finished": False},
         {"source": {"$in": ["checkfront", "tripworks", "booking"]}, "is_finished": False},
     )
+
+
+# ---------------------------------------------------------------------------
+# API keys are write-only and encrypted
+# ---------------------------------------------------------------------------
+
+def _user_doc(account):
+    return next(
+        doc for doc in _fake_mongo._get_or_create(DB_NAME, "users")._docs
+        if doc["user_id"] == account["user_id"]
+    )
+
+
+SYSTEMS = [
+    ("Checkfront", "https://venue.checkfront.com/api/3.0"),
+    ("TripWorks", "https://venue.tripworks.com"),
+    ("MyBooker", "https://api.mybooker.example/bookings"),
+]
+
+
+@pytest.mark.parametrize(("system", "url"), SYSTEMS)
+def test_an_api_key_is_encrypted_and_never_sent_back(client, secrets_key, system, url):
+    venue = new_account(f"write-only-{system}")
+    headers = account_headers(client, venue)
+    assert not client.get("/account/booking", headers=headers).json().get("has_api_key")
+
+    saved = client.put("/account/booking", headers=headers, json={
+        "system_name": system, "api_url": url, "api_key": "PLAINKEY", "api_secret": "PLAINSECRET",
+    })
+    assert saved.status_code == 200, saved.text
+    pages = [saved, client.get("/account/booking", headers=headers)]
+    if system == "Checkfront":
+        pages.append(client.get("/account/checkfront", headers=headers))
+    for page in pages:
+        assert page.json()["has_api_key"] is True
+        assert "api_key" not in page.json()
+        assert "PLAINKEY" not in page.text and "PLAINSECRET" not in page.text
+    doc = _user_doc(venue)
+    assert "PLAINKEY" not in str(doc) and "PLAINSECRET" not in str(doc)
+
+    page = client.get(f"/admin/users/{venue['user_id']}", cookies=admin_cookies())
+    assert page.status_code == 200
+    assert "PLAINKEY" not in page.text
+    # Not even the encrypted values belong on the page
+    assert "gAAAA" not in page.text
+
+
+@pytest.fixture
+def sent_credentials(monkeypatch):
+    """The key and secret each connection test would send to the booking system."""
+    from app.integrations.booking_feed import BookingFeedClient
+    from app.integrations.checkfront.client import CheckfrontApiClient
+
+    sent = []
+
+    async def checkfront(self, *, start_date="today", status_id=None):
+        sent.append(self._auth)
+        return []
+
+    async def feed(self):
+        sent.append((self._api_key, self._api_secret))
+        return []
+
+    monkeypatch.setattr(CheckfrontApiClient, "list_bookings", checkfront)
+    monkeypatch.setattr(BookingFeedClient, "list_bookings", feed)
+    return sent
+
+
+@pytest.mark.parametrize(("system", "url"), [SYSTEMS[0], SYSTEMS[2]])
+def test_a_blank_api_key_keeps_the_stored_one_and_a_new_one_replaces_it(
+    client, secrets_key, sent_credentials, system, url,
+):
+    headers = account_headers(client, new_account(f"rotate-{system}"))
+
+    def save(**fields):
+        response = client.put("/account/booking", headers=headers, json={"system_name": system, "api_url": url, **fields})
+        assert response.status_code == 200, response.text
+        assert client.post("/account/booking/test", headers=headers).status_code == 200
+
+    save(api_key="old-key", api_secret="secret")
+    save(player_field_keys="thrower")
+    save(api_key="new-key")
+    assert sent_credentials == [("old-key", "secret"), ("old-key", "secret"), ("new-key", "secret")]
+
+
+def test_a_new_checkfront_url_does_not_keep_the_old_credentials(client, secrets_key):
+    headers = account_headers(client, new_account("switch-checkfront"))
+    first = client.put("/account/booking", headers=headers, json={
+        "system_name": "Checkfront", "api_url": "https://venue.checkfront.com/api/3.0",
+        "api_key": "key", "api_secret": "secret",
+    }).json()
+    assert first["configured"] is True
+    moved = client.put("/account/booking", headers=headers, json={
+        "system_name": "Checkfront", "api_url": "https://elsewhere.example/api/3.0",
+    }).json()
+    assert (moved["has_api_key"], moved["has_secret"], moved["configured"]) == (False, False, False)
+    # The webhook key is how Checkfront calls us, so it isn't tied to the URL
+    assert moved["has_webhook_key"] is True
+
+
+@pytest.mark.parametrize(("system", "url"), [SYSTEMS[0], SYSTEMS[2]])
+def test_a_plain_text_key_from_before_still_works_and_is_encrypted_on_save(
+    client, secrets_key, sent_credentials, system, url,
+):
+    from app.secrets_box import encrypt
+
+    venue = new_account(f"legacy-{system}")
+    headers = account_headers(client, venue)
+    credentials = {"api_url": url, "api_key": "LEGACYKEY", "api_secret": encrypt("secret")}
+    if system == "Checkfront":
+        _user_doc(venue)["checkfront"] = credentials
+    else:
+        _user_doc(venue)["booking"] = {"system": "other", "system_name": system, **credentials}
+
+    shown = client.get("/account/booking", headers=headers)
+    assert shown.json()["has_api_key"] is True and shown.json()["unreadable"] is False
+    assert "LEGACYKEY" not in shown.text
+    assert client.post("/account/booking/test", headers=headers).status_code == 200
+
+    saved = client.put("/account/booking", headers=headers, json={"system_name": system, "api_url": url})
+    assert saved.status_code == 200, saved.text
+    assert "LEGACYKEY" not in str(_user_doc(venue))
+    assert client.post("/account/booking/test", headers=headers).status_code == 200
+    assert sent_credentials == [("LEGACYKEY", "secret")] * 2
+
+
+@pytest.mark.parametrize(("system", "url"), [SYSTEMS[0], SYSTEMS[2]])
+def test_an_api_key_the_server_can_no_longer_decrypt_is_reported(client, secrets_key, monkeypatch, system, url):
+    headers = account_headers(client, new_account(f"unreadable-{system}"))
+    client.put("/account/booking", headers=headers, json={"system_name": system, "api_url": url, "api_key": "key"})
+    monkeypatch.setenv("SECRETS_KEY", Fernet.generate_key().decode())
+    shown = client.get("/account/booking", headers=headers).json()
+    assert shown["unreadable"] is True
+    assert shown["has_api_key"] is False
+    assert shown["configured"] is False
+
+
+# ---------------------------------------------------------------------------
+# Booking system URLs must be public https
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("system", ["Checkfront", "TripWorks", "MyBooker"])
+def test_a_url_that_is_not_public_https_is_refused_on_save(client, secrets_key, dns, system):
+    dns["internal.example"] = ["10.1.2.3"]
+    dns["half-internal.example"] = ["93.184.216.34", "169.254.169.254"]
+    dns["mapped.example"] = ["::ffff:192.168.1.1"]
+    dns["site-local.example"] = ["fec0::1"]
+    dns["nowhere.example"] = []
+    venue = new_account(f"private-url-{system}")
+    headers = account_headers(client, venue)
+    for url in (
+        "http://venue.example/api",
+        "https://127.0.0.1/api",
+        "https://[::1]/api",
+        "https://internal.example/api",
+        "https://half-internal.example/api",
+        "https://mapped.example/api",
+        "https://site-local.example/api",
+        "https://[feff::1]/api",
+        "https://nowhere.example/api",
+        "https://",
+        "https://venue.example:port/api",
+    ):
+        body = {"system_name": system, "api_url": url, "api_key": "key", "api_secret": "secret"}
+        by_admin = client.put(f"/admin/users/{venue['user_id']}/booking", cookies=admin_cookies(), json=body)
+        for refused in (client.put("/account/booking", headers=headers, json=body), by_admin):
+            assert refused.status_code == 409, f"{url}: {refused.text}"
+            assert "booking API" in refused.json()["detail"]
+    assert client.get("/account/booking", headers=headers).json()["configured"] is False
+
+
+def test_the_checkfront_settings_refuse_a_private_url_too(client, secrets_key):
+    headers = account_headers(client, new_account("private-checkfront"))
+    refused = client.put("/account/checkfront", headers=headers, json={
+        "api_url": "https://10.0.0.8/api/3.0", "api_key": "key", "api_secret": "secret",
+    })
+    assert refused.status_code == 409
+
+
+@pytest.fixture
+def network(monkeypatch):
+    """What reaches the network. ``network.answer`` is the reply to each request."""
+    class Network:
+        def __init__(self):
+            self.requests: list[httpx.Request] = []
+            self.answer = lambda request: httpx.Response(200, json={"bookings": []})
+
+    fake = Network()
+
+    async def handle(self, request):
+        fake.requests.append(request)
+        return fake.answer(request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    return fake
+
+
+def _connect(client, name, system, url):
+    headers = account_headers(client, new_account(name))
+    saved = client.put("/account/booking", headers=headers, json={
+        "system_name": system, "api_url": url, "api_key": "key", "api_secret": "secret",
+    })
+    assert saved.status_code == 200, saved.text
+    return headers
+
+
+ON_OWN_DOMAIN = [
+    ("Checkfront", "https://book.venue.example/api/3.0"),
+    ("TripWorks", "https://book.venue.example"),
+    ("MyBooker", "https://book.venue.example/bookings"),
+]
+
+
+@pytest.mark.parametrize(("system", "url"), ON_OWN_DOMAIN)
+def test_a_host_that_later_resolves_to_a_private_address_is_not_called(
+    client, secrets_key, dns, network, system, url,
+):
+    headers = _connect(client, f"rebound-{system}", system, url)
+    dns["book.venue.example"] = ["10.1.2.3"]
+    paths = ["/account/booking/test", "/integrations/booking/sync"]
+    if system == "Checkfront":
+        paths += ["/account/checkfront/test", "/integrations/checkfront/sync"]
+    for path in paths:
+        refused = client.post(path, headers=headers)
+        assert refused.status_code == 502, path
+        assert "must be a public address" in refused.json()["detail"], path
+    assert network.requests == []
+
+
+@pytest.mark.parametrize(("system", "url"), ON_OWN_DOMAIN)
+def test_a_request_goes_to_the_address_that_was_checked(client, secrets_key, dns, network, system, url):
+    dns["book.venue.example"] = ["93.184.216.40"]
+    headers = _connect(client, f"pinned-{system}", system, url)
+    assert client.post("/account/booking/test", headers=headers).status_code == 200
+    (request,) = network.requests
+    assert request.url.host == "93.184.216.40"
+    # The booking system still sees its own name, in the request and in TLS
+    assert request.headers["host"] == "book.venue.example"
+    assert request.extensions["sni_hostname"] == "book.venue.example"
+
+
+def test_a_second_address_is_tried_when_the_first_does_not_connect(client, secrets_key, dns, network):
+    dns["book.venue.example"] = ["2606:4700::1", "93.184.216.40"]
+    headers = _connect(client, "two-addresses", *ON_OWN_DOMAIN[0])
+
+    def answer(request):
+        if request.url.host == "2606:4700::1":
+            raise httpx.ConnectError("no route to host")
+        return httpx.Response(200, json={})
+
+    network.answer = answer
+    assert client.post("/account/booking/test", headers=headers).status_code == 200
+    assert [request.url.host for request in network.requests] == ["2606:4700::1", "93.184.216.40"]
+
+
+@pytest.mark.parametrize(("system", "url"), ON_OWN_DOMAIN)
+def test_a_redirect_to_a_private_host_is_not_followed(client, secrets_key, network, system, url):
+    headers = _connect(client, f"redirect-{system}", system, url)
+    network.answer = lambda request: httpx.Response(302, headers={"location": "https://127.0.0.1/hidden"})
+    for path in ("/account/booking/test", "/integrations/booking/sync"):
+        assert client.post(path, headers=headers).status_code == 502, path
+    assert {request.url.host for request in network.requests} == {"93.184.216.34"}
+
+
+def _redirected_to(client, network, name, location):
+    """The request to ``location``, which the Venue's booking system redirects to."""  # glossary-ok: the HTTP header
+    headers = _connect(client, name, *ON_OWN_DOMAIN[2])
+    replies = [httpx.Response(302, headers={"location": location}), httpx.Response(200, json=[])]
+    network.answer = lambda request: replies.pop(0)
+    assert client.post("/account/booking/test", headers=headers).status_code == 200
+    first, second = network.requests
+    assert first.headers["x-api-key"] == "key" and "authorization" in first.headers
+    return second
+
+
+@pytest.mark.parametrize("location", [
+    "https://elsewhere.example/bookings",
+    "//elsewhere.example/bookings",
+    "https://book.venue.example:8443/bookings",
+    "https://book.venue.example.elsewhere.example/bookings",
+])
+def test_a_redirect_to_another_origin_gets_no_credentials(client, secrets_key, network, location):
+    redirected = _redirected_to(client, network, "redirect-away", location)
+    assert not {"authorization", "x-api-key"} & set(redirected.headers)
+    assert redirected.headers["accept"] == "application/json"
+
+
+@pytest.mark.parametrize("location", ["/v2/bookings", "https://BOOK.venue.example:443/v2/bookings"])
+def test_a_redirect_within_the_same_origin_keeps_the_credentials(client, secrets_key, network, location):
+    redirected = _redirected_to(client, network, "redirect-within", location)
+    assert redirected.headers["x-api-key"] == "key" and "authorization" in redirected.headers
+
+
+def test_credentials_stay_dropped_after_a_redirect_to_another_origin(client, secrets_key, network):
+    headers = _connect(client, "redirect-back", *ON_OWN_DOMAIN[2])
+    replies = [
+        httpx.Response(302, headers={"location": "https://elsewhere.example/a"}),
+        httpx.Response(302, headers={"location": "https://book.venue.example/chosen-by-elsewhere"}),
+        httpx.Response(200, json=[]),
+    ]
+    network.answer = lambda request: replies.pop(0)
+    assert client.post("/account/booking/test", headers=headers).status_code == 200
+    assert ["authorization" in request.headers for request in network.requests] == [True, False, False]

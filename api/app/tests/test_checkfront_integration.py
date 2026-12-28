@@ -1,53 +1,12 @@
 import pytest
+from pymongo.errors import DuplicateKeyError
 
 from app.integrations.checkfront.parser import parse_checkfront_payload
-from app.repositories.event_repository import EventRepository
+from app.repositories.user_repository import UserRepository
+from app.services.checkfront_accounts import CheckfrontAccount
 from app.services.checkfront_events import sync_checkfront_booking
-from app.tests.fakes import FakeMongoClient
-
-SAMPLE_BOOKING = {
-    "@attributes": {"version": "3.0", "host": "urbanaxes.checkfront.com"},
-    "booking": {
-        "@attributes": {"booking_id": "157"},
-        "status": "PAID",
-        "code": "KMVQ-060314",
-        "start_date": "1394128800",
-        "end_date": "1394128800",
-        "customer": {
-            "code": "BT5-386-579",
-            "name": "Jordan Smith",
-            "email": "jordan@example.com",
-            "region": "MD",
-            "address": "1 N Haven St",
-            "city": "Baltimore",
-            "country": "US",
-            "phone": "240-555-0100",
-            "postal_zip": "21224",
-        },
-        "fields": {
-            "customer_name": "Jordan Smith",
-            "customer_email": "jordan@example.com",
-            "customer_region": "MD",
-            "customer_address": "1 N Haven St",
-            "customer_city": "Baltimore",
-            "customer_country": "US",
-            "customer_phone": "240-555-0100",
-            "customer_postal_zip": "21224",
-        },
-        "order": {
-            "items": {
-                "item": {
-                    "@attributes": {"line_id": "1", "item_id": "42"},
-                    "start_date": "1394128800",
-                    "end_date": "1394128800",
-                    "sku": "private-event-2hr",
-                    "status": "PAID",
-                    "qty": "1",
-                }
-            }
-        },
-    },
-}
+from app.tests.checkfront_samples import API_BOOKING_DETAIL, API_INDEX_ENTRY, SAMPLE_BOOKING
+from app.tests.helpers import SECRETS_KEY, VENUE_ID, account_headers, new_account, venue_repo
 
 
 def test_parse_checkfront_payload_extracts_customer_name():
@@ -77,11 +36,11 @@ def test_parse_checkfront_payload_supports_extra_player_field():
 @pytest.mark.asyncio
 async def test_sync_checkfront_booking_creates_event(monkeypatch):
     monkeypatch.setenv("CHECKFRONT_GROUP_MODE", "booking")
-    repo = EventRepository(FakeMongoClient())
+    repo = venue_repo()
     booking = parse_checkfront_payload(SAMPLE_BOOKING)
     assert booking is not None
 
-    event = await sync_checkfront_booking(repo, booking)
+    event = await sync_checkfront_booking(repo, booking, VENUE_ID)
     assert event is not None
     assert event.source == "checkfront"
     assert event.players == ["Jordan Smith"]
@@ -91,7 +50,7 @@ async def test_sync_checkfront_booking_creates_event(monkeypatch):
 @pytest.mark.asyncio
 async def test_sync_checkfront_booking_session_mode_merges_names(monkeypatch):
     monkeypatch.setenv("CHECKFRONT_GROUP_MODE", "session")
-    repo = EventRepository(FakeMongoClient())
+    repo = venue_repo()
 
     first = parse_checkfront_payload(SAMPLE_BOOKING)
     second_payload = {
@@ -108,8 +67,8 @@ async def test_sync_checkfront_booking_session_mode_merges_names(monkeypatch):
     }
     second = parse_checkfront_payload(second_payload)
 
-    event_one = await sync_checkfront_booking(repo, first)
-    event_two = await sync_checkfront_booking(repo, second)
+    event_one = await sync_checkfront_booking(repo, first, VENUE_ID)
+    event_two = await sync_checkfront_booking(repo, second, VENUE_ID)
 
     assert event_one is not None
     assert event_two is not None
@@ -117,52 +76,36 @@ async def test_sync_checkfront_booking_session_mode_merges_names(monkeypatch):
     assert event_two.players == ["Jordan Smith", "Alex Lee"]
 
 
-def test_checkfront_webhook_requires_secret(client, monkeypatch):
-    monkeypatch.delenv("CHECKFRONT_WEBHOOK_SECRET", raising=False)
-    response = client.post("/integrations/checkfront/webhook", json=SAMPLE_BOOKING)
-    assert response.status_code == 503
+@pytest.mark.parametrize("group_mode", ["booking", "session"])
+async def test_an_import_that_lost_the_race_leaves_the_other_imports_event(monkeypatch, group_mode):
+    monkeypatch.setenv("CHECKFRONT_GROUP_MODE", group_mode)
+    repo = venue_repo()
+    events = await repo._collection()
+    insert = events.insert_one
+
+    async def other_import_got_in_first(doc):
+        # What the unique (owner, booking id) index does; the User is disabled just after
+        await insert({**doc, "event_id": "the-other-imports-event"})
+        await UserRepository(repo.mongo_client).update_fields(VENUE_ID, {"disabled": True})
+        raise DuplicateKeyError("E11000")
+
+    monkeypatch.setattr(events, "insert_one", other_import_got_in_first)
+    event = await sync_checkfront_booking(repo, parse_checkfront_payload(SAMPLE_BOOKING), VENUE_ID)
+
+    assert event is not None and event.event_id == "the-other-imports-event"
+    stored = await repo.get_event("the-other-imports-event")
+    assert stored is not None and not stored.is_finished
 
 
-def test_checkfront_webhook_creates_event(client, monkeypatch):
+def test_the_webhook_without_a_venue_is_gone(client, monkeypatch):
     monkeypatch.setenv("CHECKFRONT_WEBHOOK_SECRET", "test-secret")
-    monkeypatch.setenv("CHECKFRONT_GROUP_MODE", "booking")
     response = client.post(
         "/integrations/checkfront/webhook",
         json=SAMPLE_BOOKING,
         headers={"X-Checkfront-Webhook-Key": "test-secret"},
     )
-    assert response.status_code == 200
-    data = response.json()
-    assert data["source"] == "checkfront"
-    assert data["players"] == ["Jordan Smith"]
-    assert data["ruleset"] == "iatf"
+    assert response.status_code == 404
 
-
-API_INDEX_ENTRY = {
-    "booking_id": 157,
-    "code": "KMVQ-060314",
-    "status_id": "PAID",
-    "customer_name": "Jordan Smith",
-    "customer_email": "jordan@example.com",
-    "summary": "Private Event 2Hr",
-    "date_desc": "Thu Jun 11, 2026",
-}
-
-API_BOOKING_DETAIL = {
-    "booking/157": {
-        **API_INDEX_ENTRY,
-        "start_date": 1394128800,
-        "fields": {"customer_name": "Jordan Smith"},
-        "items": {
-            "item": {
-                "item_id": "42",
-                "sku": "private-event-2hr",
-                "qty": "1",
-                "start_date": "1394128800",
-            }
-        },
-    }
-}
 
 # Real Checkfront API 3.0 detail shape (Baltimore): code lives in `id`,
 # items are keyed by line number, customer fields may live in `meta`.
@@ -320,7 +263,7 @@ def test_parse_unwraps_field_value_dicts():
 @pytest.mark.asyncio
 async def test_sync_keeps_real_customer_on_placeholder_sku(monkeypatch):
     monkeypatch.setenv("CHECKFRONT_GROUP_MODE", "booking")
-    repo = EventRepository(FakeMongoClient())
+    repo = venue_repo()
     payload = {
         "booking": {
             "booking_id": 404,
@@ -331,7 +274,7 @@ async def test_sync_keeps_real_customer_on_placeholder_sku(monkeypatch):
         }
     }
     booking = parse_checkfront_payload(payload)
-    event = await sync_checkfront_booking(repo, booking)
+    event = await sync_checkfront_booking(repo, booking, VENUE_ID)
     assert event is not None
     assert event.event_name == "Brian Party (HPJF-140826)"
     assert event.players == ["Brian Party"]
@@ -340,7 +283,7 @@ async def test_sync_keeps_real_customer_on_placeholder_sku(monkeypatch):
 @pytest.mark.asyncio
 async def test_sync_skips_placeholder_bookings(monkeypatch):
     monkeypatch.setenv("CHECKFRONT_GROUP_MODE", "booking")
-    repo = EventRepository(FakeMongoClient())
+    repo = venue_repo()
     payload = {
         "booking": {
             "booking_id": 403,
@@ -351,14 +294,14 @@ async def test_sync_skips_placeholder_bookings(monkeypatch):
         }
     }
     booking = parse_checkfront_payload(payload)
-    event = await sync_checkfront_booking(repo, booking)
+    event = await sync_checkfront_booking(repo, booking, VENUE_ID)
     assert event is None
 
 
 @pytest.mark.asyncio
 async def test_sync_accepts_arrived_stop_status(monkeypatch):
     monkeypatch.setenv("CHECKFRONT_GROUP_MODE", "booking")
-    repo = EventRepository(FakeMongoClient())
+    repo = venue_repo()
     payload = {
         "booking": {
             **SAMPLE_BOOKING["booking"],
@@ -366,7 +309,7 @@ async def test_sync_accepts_arrived_stop_status(monkeypatch):
         }
     }
     booking = parse_checkfront_payload(payload)
-    event = await sync_checkfront_booking(repo, booking)
+    event = await sync_checkfront_booking(repo, booking, VENUE_ID)
     assert event is not None
     assert event.players == ["Jordan Smith"]
 
@@ -382,18 +325,15 @@ async def test_pull_checkfront_bookings(monkeypatch):
         async def get_booking(self, booking_id: str, *, code: str | None = None):
             return API_BOOKING_DETAIL
 
-    repo = EventRepository(FakeMongoClient())
+    repo = venue_repo()
     from app.services.checkfront_pull import pull_checkfront_bookings
 
-    result = await pull_checkfront_bookings(repo, client=FakeApi())
+    result = await pull_checkfront_bookings(repo, client=FakeApi(), account=CheckfrontAccount(owner=VENUE_ID))
     assert result.synced == 1
     assert result.events[0].players == ["Jordan Smith"]
 
 
-def test_checkfront_sync_requires_auth(client, monkeypatch):
-    monkeypatch.setenv("CHECKFRONT_API_URL", "https://example.checkfront.com/api/3.0")
-    monkeypatch.setenv("CHECKFRONT_API_KEY", "key")
-    monkeypatch.setenv("CHECKFRONT_API_SECRET", "secret")
+def test_checkfront_sync_requires_auth(client):
     response = client.post("/integrations/checkfront/sync")
     assert response.status_code in {401, 403}
 
@@ -403,19 +343,17 @@ def test_checkfront_status_requires_auth(client):
     assert response.status_code in {401, 403}
 
 
-def test_checkfront_status_reports_configuration(client, monkeypatch, auth_token):
-    # Environment credentials belong to the CHECKFRONT_OWNER user only
-    monkeypatch.setenv("CHECKFRONT_OWNER", "testuser")
-    monkeypatch.setenv("CHECKFRONT_API_URL", "https://urbanaxesbaltimore.checkfront.com/api/3.0")
-    monkeypatch.setenv("CHECKFRONT_API_KEY", "key")
-    monkeypatch.setenv("CHECKFRONT_API_SECRET", "secret")
+def test_checkfront_status_reports_configuration(client, monkeypatch):
+    monkeypatch.setenv("SECRETS_KEY", SECRETS_KEY)
     monkeypatch.setenv("CHECKFRONT_SYNC_INTERVAL_SECONDS", "300")
     monkeypatch.setenv("CHECKFRONT_GROUP_MODE", "booking")
+    auth = account_headers(client, new_account("cf-status"))
+    saved = client.put("/account/checkfront", headers=auth, json={
+        "api_url": "https://urbanaxesbaltimore.checkfront.com/api/3.0", "api_key": "key", "api_secret": "secret",
+    })
+    assert saved.status_code == 200, saved.text
 
-    response = client.get(
-        "/integrations/checkfront/status",
-        headers={"Authorization": f"Bearer {auth_token}"},
-    )
+    response = client.get("/integrations/checkfront/status", headers=auth)
     assert response.status_code == 200
     data = response.json()
     assert data["configured"] is True

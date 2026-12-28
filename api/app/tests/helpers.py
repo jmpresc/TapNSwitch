@@ -7,7 +7,9 @@ import bcrypt
 from cryptography.fernet import Fernet
 
 from app.db.mongo import DB_NAME
-from app.tests.conftest import _fake_mongo
+from app.repositories.event_repository import EventRepository
+from app.tests.conftest import ADMIN_TOKEN, _fake_mongo
+from app.tests.fakes import FakeMongoClient
 
 # The key Venue secrets (Checkfront credentials) are sealed with in tests
 SECRETS_KEY = Fernet.generate_key().decode()
@@ -85,7 +87,7 @@ def win(client, token, match, winner):
 
 # --- Venue accounts ------------------------------------------------------------
 
-def new_account(prefix: str, password: str = "venuepassword") -> dict:
+def new_account(prefix: str, password: str = "venuepassword", is_admin: bool = False) -> dict:
     """A fresh venue User with its own name, so tests never share a floor."""
     name = f"{prefix}-{uuid.uuid4().hex[:8]}"
     doc = {
@@ -94,10 +96,20 @@ def new_account(prefix: str, password: str = "venuepassword") -> dict:
         "email": f"{name}@example.com",
         "password_hash": bcrypt.hashpw(password.encode(), bcrypt.gensalt(4)).decode(),
         "created_at": datetime.now(UTC),
-        "is_admin": False,
+        "is_admin": is_admin,
     }
     _fake_mongo._get_or_create(DB_NAME, "users")._docs.append(doc)
     return {"user_id": doc["user_id"], "name": name, "password": password}
+
+
+VENUE_ID = "venue-user-id"
+
+
+def venue_repo():
+    """Events in a store of their own, whose only User is ``VENUE_ID``."""
+    mongo = FakeMongoClient()
+    mongo._get_or_create(DB_NAME, "users")._docs.append({"user_id": VENUE_ID, "user_name": "venue"})
+    return EventRepository(mongo)
 
 
 def login(client, account, password=None):
@@ -110,6 +122,25 @@ def account_headers(client, account):
     response = login(client, account)
     assert response.status_code == 200, response.text
     return headers(response.json()["access_token"])
+
+
+def post_admin_sign_in(client, account, password=None, **request):
+    """The admin panel's reply to a sign-in, right or wrong."""
+    raw = f"{account['name']}:{password or account['password']}".encode()  # glossary-ok: code name
+    return client.post("/admin/login", data={"credentials": base64.b64encode(raw).decode()},
+                       follow_redirects=False, **request)
+
+
+def admin_sign_in(client, account):
+    """The session cookie of an Admin signed in to the admin panel."""
+    response = post_admin_sign_in(client, account)
+    assert response.status_code == 302, response.text
+    return {"admin_session": response.cookies["admin_session"]}
+
+
+def admin_cookies():
+    """The session cookie of an Admin who is always signed in (see conftest.py)."""
+    return {"admin_session": ADMIN_TOKEN}
 
 
 # --- Clients and the Lock ----------------------------------------------------

@@ -4,19 +4,19 @@ REST API for scoring and managing axe throwing matches. Built with FastAPI, Mong
 
 ## Features
 
-- Token-based authentication with rate limiting
-- Invite-only user registration via registration tokens
+- Token-based authentication, with sign-in limited per IP address and per username (10 a minute each)
+- Invite-only registration: an Admin creates an Invite in the admin panel
 - Hierarchical data model: Events → Matches → Rounds → Throws
 - Optimistic locking on events and matches to prevent concurrent write conflicts
-- Prometheus metrics at `/metrics`
+- Prometheus metrics at `/metrics`, when `METRICS_TOKEN` is set
 - Web-based admin panel at `/admin`
 
 ## Stack
 
 - **Framework:** FastAPI (async)
 - **Database:** MongoDB (via the PyMongo async driver)
-- **Cache / Sessions:** Redis
-- **Auth:** Bearer tokens (stored as SHA-256 hashes in Redis, TTL 1 hour)
+- **Cache / Sessions:** Redis 7 or later
+- **Auth:** Bearer tokens (stored as SHA-256 hashes in Redis, TTL 1 week; admin panel sessions 1 hour)
 
 ## Environment Variables
 
@@ -33,19 +33,17 @@ All variables are read through one `Settings` class in `app/settings.py` (pydant
 
 | Variable | Default | Description |
 |---|---|---|
-| `ENV` | — | `production` disables the API docs and sends HSTS. `development` replaces a set of mock events for the initial admin on every start (random thrower names): round robin groups of 3 and 10, and Swiss tournaments of 5 (2 rounds, 2-round matches) and 25 (5 rounds, 3-round matches), each with the top 8 to the bracket |
+| `ENV` | `development` | Anything other than `development` is production: no API docs, HSTS, CORS limited to `CORS_ORIGINS`, and no start while `INITIAL_ADMIN_PASSWORD`, `SECRETS_KEY` or the password in `MONGODB_URI` or `REDIS_URI` is empty or `changeme`. The stock deploy sets `production`. `development` recreates mock events for the initial admin on every start, with random names. On IATF: Round Robin events of 3 and 10 Players, and Swiss tournaments of 5 (2 Swiss Rounds, 2-round matches) and 25 (5 Swiss Rounds, 3-round matches), both with the top 8 to the Bracket. On Urban: a Round Robin event of 4 Players and a Swiss tournament of 7 (3 Swiss Rounds, 2-round matches, a Ghost Match each Swiss Round, top 4 to the Bracket) |
 | `APP_NAME` | — | Application name shown in OpenAPI UI |
 | `LOG_LEVEL` | `INFO` | Python log level |
-| `CORS_ORIGINS` | — (all origins) | Comma-separated allowed origins |
+| `CORS_ORIGINS` | `APP_URL`; all origins in development | Comma-separated allowed origins. Production refuses a wildcard, and needs this or `APP_URL` |
+| `TRUSTED_PROXIES` | — | Comma-separated IPs and CIDRs of the proxies in front of the API. A request from one of them is rate limited by the client address in its `X-Forwarded-For`; from anywhere else the header is ignored. Anything that isn't an address stops the API starting |
+| `METRICS_TOKEN` | — | Turns on Prometheus metrics at `/metrics`, which then require `Authorization: Bearer <METRICS_TOKEN>`. Unset: `/metrics` answers 404 |
 | `INITIAL_ADMIN_PASSWORD` | — | If set and no admin exists, create one on startup |
 | `INITIAL_ADMIN_USERNAME` | `admin` | Username for that first admin |
 | `INITIAL_ADMIN_EMAIL` | `admin@local.dev` | Email for that first admin |
-| `SECRETS_KEY` | — | Fernet key that encrypts each account's stored Checkfront secret and webhook key. Needed before credentials can be saved in the admin panel. Make one with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`; changing it makes stored secrets unreadable until re-entered |
-| `APP_URL` | — | Public address of the scoring app, used for the lane TV links in the admin panel (e.g. `https://scores.example.com`). Unset: the panel shows paths only |
-| `CHECKFRONT_OWNER` | — | Legacy single-venue setup: the user the `CHECKFRONT_API_*`/`CHECKFRONT_WEBHOOK_SECRET` variables belong to, and the owner of Checkfront events imported before events had owners. Ignored for other accounts, and for this one once it saves its own credentials |
-| `CHECKFRONT_WEBHOOK_SECRET` | — | Shared secret for the legacy `POST /integrations/checkfront/webhook`; the webhook answers 503 until set |
-| `CHECKFRONT_API_URL` | — | Checkfront API base URL, e.g. `https://<site>.checkfront.com/api/3.0` |
-| `CHECKFRONT_API_KEY` / `CHECKFRONT_API_SECRET` | — | Checkfront API token; pull sync needs URL, key and secret |
+| `SECRETS_KEY` | — | Fernet key that encrypts each User's stored booking system API key and secret, and its Checkfront webhook key. Needed before credentials can be saved in the admin panel. Make one with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`; changing it makes them unreadable until re-entered |
+| `APP_URL` | — | Public address of the scoring app, used for the Invite and lane TV links in the admin panel (e.g. `https://scores.example.com`). Unset: the panel shows paths only. Also the allowed origin in production when `CORS_ORIGINS` is empty |
 | `CHECKFRONT_API_CLIENT_IP` | `127.0.0.1` | Sent to Checkfront as `X-Forwarded-For` |
 | `CHECKFRONT_SYNC_INTERVAL_SECONDS` | `0` | Background pull interval; `0` disables it. Must be an integer |
 | `CHECKFRONT_GROUP_MODE` | `session` | `booking` (one event per booking) or `session` (merge by time slot + item); anything else means `session` |
@@ -54,21 +52,21 @@ All variables are read through one `Settings` class in `app/settings.py` (pydant
 | `CHECKFRONT_PULL_FETCH_DETAIL` | `true` | Fetch each booking's detail during pull; `0`/`false`/`no` turn it off |
 | `VENUE_TIMEZONE` | `America/New_York` | Timezone for "today" filters (`CHECKFRONT_TIMEZONE` is the legacy fallback) |
 
-`FORWARDED_ALLOW_IPS` is read by uvicorn, not the app: it lists the proxy IPs whose `X-Forwarded-For` is trusted (default `127.0.0.1`). The app itself does not read `CF-Connecting-IP`.
+`TRUSTED_PROXIES` alone decides whose `X-Forwarded-For` counts. uvicorn has its own handling of that header, which trusts `127.0.0.1` (or `FORWARDED_ALLOW_IPS`) and rewrites the address before the app sees it, so always start the API with `--no-proxy-headers`, as the Dockerfile does. The app does not read `CF-Connecting-IP`.
 
 ## Venue accounts
 
-A user is a venue account (Baltimore, Durham, ...), not a thrower. Accounts are identified by `user_id` (a UUID): tokens, event owners, floors and lane links all use it, so an account can be renamed (admin panel) without losing anything. On startup, events and lane links stored with a user *name* as owner are rewritten to the id; Checkfront events stored before owners existed go to `CHECKFRONT_OWNER` (an event whose owner matches no user is logged and stays hidden).
+A User is who signs in (Baltimore, Durham, ...), never a Player. Users are identified by `user_id` (a UUID): tokens, Event owners, Floors and lane links all use it, so a User can be renamed (admin panel) without losing anything. On startup, events and lane links stored with a user *name* as owner are rewritten to the id. An event whose owner matches no User, including Checkfront imports stored before Events had owners, is logged and stays hidden.
 
 Each account owns:
 
 - **Its events.** Only the owning account can see or change an event, its matches, rounds and throws: any other account gets 404, as if it did not exist. Reading them needs a token too (`GET /event/{id}`, `/match/...`, `/round/...`, `/throw/...`; throw search needs a `match_id`, `round_id` or `event_id`). A match outside any event belongs to whoever created it. Only lane TVs and the tournament board are public.
 - **A floor:** its colored arenas and their lanes, starting from the Baltimore layout (6 arenas, 2 lanes each) and edited under **Settings → Lanes** in the app (`/floor` routes below). An arena that an open group is on cannot be removed or have lanes added or removed until the group moves or closes; an arena keeps at least one lane.
-- **Checkfront credentials,** set by the account under **Settings** in the app (or by an admin in the admin panel): API URL, key and secret (encrypted with `SECRETS_KEY`), optional thrower field keys, and a generated webhook key. Its webhook is `POST /integrations/checkfront/webhook/{user_id}` with the key in `X-Checkfront-Webhook-Key`; the background sync pulls every account that has credentials.
+- **Checkfront credentials,** set by the User under **Settings** in the app (or by an Admin in the admin panel): API URL, key and secret (the key and secret are encrypted with `SECRETS_KEY` and never shown again), optional Player field keys, and a generated webhook key. The API URL of any booking system must be https on a public address; that is checked on save and again on every request. Its webhook is `POST /integrations/checkfront/webhook/{user_id}` with the key in `X-Checkfront-Webhook-Key`; the background sync pulls every User that has credentials.
 - **Lane TV links:** every lane has a UUID. A TV opens `{APP_URL}/#/tv/{lane_uuid}` and stays on that lane. Links are listed, copied and replaced under Settings and in the admin panel; removing a lane or replacing its link retires the old one.
 - **A lane TV timeout** (`tv_idle_minutes`, default 60, `0` = never): a TV goes back to "Waiting for match" once its lane has had no new score for that long.
 
-The admin panel's user page also sets the password (which signs the account out everywhere), the venue name and TV timeout, admin access and disabled state, and has **sign out everywhere**. Tokens carry the account's sign-out epoch, so bumping it ends every token at once.
+The admin panel's user page also sets the password (which signs the User out everywhere), the venue name and TV timeout, admin access and disabled state, and has **sign out everywhere**. App and admin panel tokens carry the User's sign-out epoch, so bumping it ends every session at once; a new password, disabling, revoking admin and **sign out everywhere** all bump it. Every admin panel request also looks the User up, and is refused once they are gone, disabled or no longer an Admin.
 
 ## Lanes, lane TVs and the tournament board
 
@@ -117,7 +115,7 @@ export MONGODB_URI="mongodb://localhost:27017/admin"
 export REDIS_URI="redis://localhost:6379/0"
 
 # Run the API
-uvicorn app.main:app --reload --port 8000
+uvicorn app.main:app --reload --port 8000 --no-proxy-headers
 ```
 
 API docs (Swagger UI) will be available at `http://localhost:8000/`.
@@ -135,7 +133,7 @@ Event
 
 **Finishing:** Once an event or match is marked finished, no new child records can be created under it.
 
-**Deleting:** `DELETE /event/{id}` also deletes the event's matches, their rounds, and its throws; `DELETE /match/{id}` also deletes the match's rounds and throws. The admin delete for `events` and `matches` does the same.
+**Deleting:** `DELETE /event/{id}` also deletes the event's matches, their rounds, and its throws; `DELETE /match/{id}` also deletes the match's rounds and throws. The admin delete for `events` and `matches` does the same. Deleting a User in the admin panel signs them out everywhere and removes all their Events, their Matches outside any Event, their Floor and their Lane TV links. Admins can't delete their own User (`409`). A token whose User is gone or disabled is refused.
 
 **Rosters:** each thrower has a UUID (`roster[].player_id`) that matches, throws, `late_players` and standings refer to, so renaming moves no scores. `players` lists the names of active throwers. Events stored before this use the name as the id. Roster edits are versioned conditional updates, so two devices editing one roster cannot overwrite each other. Leaving early keeps a thrower in the standings; removing does not. Either way their unthrown group matches become solo matches for the opponent, and bracket opponents advance. Arena assignment (`PUT /event/{id}/arenas`) runs under a short Redis lock so two groups cannot claim the same arena.
 
@@ -145,12 +143,15 @@ Event
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| `POST` | `/auth/register` | No | Register with an invite token |
+| `POST` | `/auth/register` | No | Create a User from an Invite: `username`, `email`, `password` and `invite`. 400 if the Invite is unknown, used or expired, or its creator is no longer an active Admin |
 | `POST` | `/auth/login` | No | Login, returns bearer token |
+| `POST` | `/auth/refresh` | Yes | A new token in place of the presented one, which stops working 60 seconds later |
 | `POST` | `/auth/logout` | Yes | Invalidate current token |
 | `GET` | `/auth/user` | Yes | Get current user info |
 
-Login and register expect `credentials` as a base64-encoded `username:password` string.
+Login expects `credentials` as a base64-encoded (UTF-8) `username:password` string.
+
+**Invites:** an Admin creates one under **create Invite** in the admin panel, which shows its link, `{APP_URL}/#/invite/{token}`, only then. The `invites` collection keeps a SHA-256 hash of the token, who created it, when, and when it expires (7 days). Registering checks that the creator is still an Admin and not disabled, so an Invite stops working when they lose admin access. Registering takes the Invite out of the store before creating the User, so it works once even for two requests at the same time, and puts it back if no User was created.
 
 ### Events — `/event`
 
@@ -224,18 +225,11 @@ Login and register expect `credentials` as a base64-encoded `username:password` 
 | `GET` | `/tv/{lane_uuid}/stream` | No | A lane TV's state as server-sent events |
 | `GET` | `/event/{event_id}/board` | No | Tournament board: lanes, now / on deck, standings |
 
-### Players — `/player`
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| `POST` | `/player` | Yes | Create a player |
-| `GET` | `/player` | No | List all players |
-| `GET` | `/player/{player_id}` | No | Get player by ID |
-| `DELETE` | `/player/{player_id}` | Yes | Delete player |
-
 ## Admin Panel
 
-A browser-based admin interface is available at `/admin/login`. Requires a user account with `is_admin: true`.
+A browser-based admin interface is available at `/admin/login`. Requires a User with `is_admin: true`, checked on every request.
+
+Every request under `/admin` other than `GET`, `HEAD` and `OPTIONS`, sign-in included, must carry an `Origin` (or a `Referer` when there is no `Origin`) that matches the panel's own origin, or it gets a `403`. That origin is the `Host` header with `https` in production and the request's own scheme in development, so a proxy must pass `Host` through. Scripts that call these routes have to send `Origin` themselves.
 
 To create an initial admin user:
 

@@ -1,16 +1,18 @@
 """Which booking system a venue uses, and the API details for it.
 
-Checkfront credentials stay in the user's ``checkfront`` field (including the
-legacy CHECKFRONT_* environment variables for CHECKFRONT_OWNER). TripWorks and
-any other named system are stored on ``booking``. The name is what staff type. Checkfront and TripWorks use their own
-APIs when the name matches; every other name is called at the saved URL.
+Checkfront credentials stay in the user's ``checkfront`` field. TripWorks and
+any other named system are stored on ``booking``. The name is what staff type.
+Checkfront and TripWorks use their own APIs when the name matches; every other
+name is called at the saved URL.
 """
 from dataclasses import dataclass, field
 
 from app.db.mongo import MongoClient
+from app.integrations.tripworks.client import TripworksApiClient, without_rest
 from app.repositories.user_repository import UserRepository
-from app.secrets_box import decrypt, encrypt
+from app.secrets_box import decrypt, decrypt_or_plain, encrypt
 from app.services import checkfront_accounts
+from app.services.booking_credentials import checked_api_url, credentials_unreadable, store_api_key
 from app.services.checkfront_accounts import CheckfrontAccount
 from app.services.errors import ConflictError, NotFoundError
 
@@ -42,7 +44,6 @@ class BookingAccount:
     api_secret: str = ""
     webhook_key: str = ""
     player_field_keys: list[str] = field(default_factory=list)
-    from_env: bool = False
     unreadable: bool = False
 
     @property
@@ -68,7 +69,6 @@ def as_checkfront(account: BookingAccount) -> CheckfrontAccount:
         api_secret=account.api_secret,
         webhook_key=account.webhook_key,
         player_field_keys=list(account.player_field_keys),
-        from_env=account.from_env,
     )
 
 
@@ -85,10 +85,7 @@ def _from_checkfront(doc: dict, system_name: str = "") -> BookingAccount | None:
         api_secret=account.api_secret,
         webhook_key=account.webhook_key,
         player_field_keys=list(account.player_field_keys),
-        from_env=account.from_env,
-        unreadable=bool(doc.get("checkfront")) and (
-            bool(doc["checkfront"].get("api_secret")) and not account.api_secret
-        ),
+        unreadable=credentials_unreadable(doc["checkfront"], account.api_key, account.api_secret),
     )
 
 
@@ -98,16 +95,16 @@ def _from_stored(doc: dict, stored: dict) -> BookingAccount | None:
     if slug == "checkfront":
         return _from_checkfront(doc, stored.get("system_name") or label or "Checkfront")
     secret = decrypt(stored["api_secret"]) or "" if stored.get("api_secret") else ""
-    unreadable = bool(stored.get("api_secret")) and not secret
+    api_key = decrypt_or_plain(stored.get("api_key") or "") or ""
     account = BookingAccount(
         owner=doc["user_id"],
         system=slug,
         system_name=stored.get("system_name") or label,
         api_url=stored.get("api_url") or "",
-        api_key=stored.get("api_key") or "",
+        api_key=api_key,
         api_secret=secret,
         player_field_keys=list(stored.get("player_field_keys") or []),
-        unreadable=unreadable,
+        unreadable=credentials_unreadable(stored, api_key, secret),
     )
     return account if account.system else None
 
@@ -122,7 +119,7 @@ def account_from_doc(doc: dict) -> BookingAccount | None:
 
 
 def summary(doc: dict) -> dict:
-    """What Settings and the admin panel show. Secrets stay on the server."""
+    """What Settings and the admin panel show. The API key and secret stay on the server."""
     account = account_from_doc(doc)
     if account is None:
         return {"system": "", "system_name": "", "supported": False, "configured": False}
@@ -131,10 +128,9 @@ def summary(doc: dict) -> dict:
         "system_name": account.system_name,
         "supported": account.supported,
         "configured": account.api_configured,
-        "from_env": account.from_env,
         "api_url": account.api_url,
-        # TripWorks keeps its bearer token with the secret, never in the clear.
-        "api_key": "" if account.system == "tripworks" else account.api_key,
+        # A TripWorks API key is its bearer token, which is kept as the secret.
+        "has_api_key": bool(account.api_secret if account.system == "tripworks" else account.api_key),
         "has_secret": bool(account.api_secret),
         "has_webhook_key": bool(account.webhook_key) if account.system == "checkfront" else False,
         "player_field_keys": ", ".join(account.player_field_keys),
@@ -144,17 +140,6 @@ def summary(doc: dict) -> dict:
 
 def _field_keys(raw: str) -> list[str]:
     return [key.strip() for key in (raw or "").split(",") if key.strip()]
-
-
-def _https_url(raw: str, *, strip_rest: bool = False) -> str:
-    api_url = (raw or "").strip().rstrip("/")
-    # TripWorks serves its API under /rest on the Venue host. Other systems
-    # may use a path that ends in /rest, so only TripWorks loses that suffix.
-    if strip_rest and api_url.endswith("/rest"):
-        api_url = api_url[: -len("/rest")]
-    if api_url and not api_url.startswith("https://"):
-        raise ConflictError("The booking API URL must start with https://")
-    return api_url
 
 
 async def account_for(mongo_client: MongoClient, user_id: str) -> BookingAccount | None:
@@ -172,16 +157,11 @@ async def pollable_accounts(mongo_client: MongoClient) -> list[BookingAccount]:
         for doc in await repo.users_with_booking()
         if not doc.get("disabled")
     ]
-    owner = await checkfront_accounts.checkfront_owner_id(mongo_client)
-    if owner and all(account is None or account.owner != owner for account in accounts):
-        owner_doc = await repo.get_user_doc(owner)
-        if owner_doc and not owner_doc.get("disabled"):
-            accounts.append(account_from_doc(owner_doc))
     return [account for account in accounts if account and account.supported and account.api_configured]
 
 
 async def save(mongo_client: MongoClient, user_id: str, fields: dict) -> dict:
-    """Store the system name and its API details. A blank secret keeps the stored one."""
+    """Store the system name and its API details. A blank key or secret keeps the stored one."""
     slug, label = resolve_system(fields.get("system_name") or "")
     if not slug:
         raise ConflictError("Enter the booking system this Venue uses")
@@ -196,9 +176,10 @@ async def save(mongo_client: MongoClient, user_id: str, fields: dict) -> dict:
         return created
 
     stored = dict(doc.get("booking") or {})
-    api_url = _https_url(fields.get("api_url") or "", strip_rest=slug == "tripworks")
-    # A new system or host must not keep the previous secret. A blank secret
-    # only means "keep it" when the Venue is editing the same connection.
+    typed_url = fields.get("api_url") or ""
+    api_url = await checked_api_url(without_rest(typed_url) if slug == "tripworks" else typed_url)
+    # A new system or host must not keep the previous credentials. A blank
+    # one only means "keep it" when the Venue is editing the same connection.
     changed = stored.get("system") != slug or (stored.get("api_url") or "") != api_url
     if changed:
         stored.pop("api_key", None)
@@ -215,9 +196,7 @@ async def save(mongo_client: MongoClient, user_id: str, fields: dict) -> dict:
         stored["api_key"] = ""
         stored.pop("webhook_key", None)
     else:
-        new_key = (fields.get("api_key") or "").strip()
-        if changed or new_key:
-            stored["api_key"] = new_key
+        store_api_key(stored, (fields.get("api_key") or "").strip())
         if token:
             stored["api_secret"] = encrypt(token)
     await repo.update_fields(user_id, {"booking": stored}, unset=("checkfront",))
@@ -241,7 +220,6 @@ async def test_connection(mongo_client: MongoClient, user_id: str) -> int:
     if account.system == "checkfront":
         return await checkfront_accounts.test_connection(mongo_client, user_id)
     if account.system == "tripworks":
-        from app.integrations.tripworks.client import TripworksApiClient
         from app.services.tripworks_pull import venue_today
 
         client = TripworksApiClient.from_account(account)

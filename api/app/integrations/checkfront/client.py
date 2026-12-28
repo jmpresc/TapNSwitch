@@ -1,8 +1,7 @@
 from typing import Any
 
-import httpx
-
 from app.integrations.checkfront.parser import iter_checkfront_index_entries
+from app.integrations.public_http import get_public
 from app.logger import get_logger
 from app.settings import get_settings
 
@@ -29,19 +28,6 @@ class CheckfrontApiClient:
         self._client_ip = client_ip
 
     @classmethod
-    def from_env(cls) -> "CheckfrontApiClient | None":
-        settings = get_settings()
-        base_url = settings.checkfront_api_url.rstrip("/")
-        if not base_url or not settings.checkfront_api_key or not settings.checkfront_api_secret:
-            return None
-        return cls(
-            base_url=base_url,
-            api_key=settings.checkfront_api_key,
-            api_secret=settings.checkfront_api_secret,
-            client_ip=settings.checkfront_api_client_ip,
-        )
-
-    @classmethod
     def from_account(cls, account) -> "CheckfrontApiClient | None":
         """A client for a ``CheckfrontAccount``, or None without API credentials."""
         if not account or not account.api_configured:
@@ -61,13 +47,9 @@ class CheckfrontApiClient:
 
     async def _get(self, path: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
         url = f"{self._base_url}/{path.lstrip('/')}"
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.get(
-                url,
-                params=params,
-                auth=self._auth,
-                headers=self._headers(),
-            )
+        response = await get_public(
+            url, system="Checkfront", error=CheckfrontApiError, params=params, auth=self._auth, headers=self._headers(),
+        )
         if response.status_code >= 400:
             logger.warning("Checkfront API %s failed: %s", path, response.status_code)
             raise CheckfrontApiError(

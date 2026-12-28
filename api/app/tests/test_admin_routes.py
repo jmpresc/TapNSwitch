@@ -7,63 +7,14 @@ the shared FakeRedisClient and pass them explicitly via `cookies=`.
 """
 import base64
 import hashlib
-import json
-import time
 
-import bcrypt
 import pytest
 
-from app.db.mongo import DB_NAME
+from app.tests.conftest import ADMIN_PASSWORD, ADMIN_USERNAME, _fake_redis, seed_admin_session
+from app.tests.helpers import admin_cookies
 
-# Import the shared fake instances seeded in conftest so we can manipulate
-# them at module level (before any fixtures run).
-from app.tests.conftest import _fake_mongo, _fake_redis
-
-# ---------------------------------------------------------------------------
-# Module-level setup: seed an admin user + a known session token
-# ---------------------------------------------------------------------------
-
-_ADMIN_USERNAME = "adminuser"
-_ADMIN_PASSWORD = "adminpassword"
-_ADMIN_TOKEN = "test-admin-session-token-fixed"
 _LOGOUT_TOKEN = "test-admin-logout-token-fixed"
-
-
-def _seed_admin():
-    users = _fake_mongo._get_or_create(DB_NAME, "users")
-    # Avoid double-seeding across test re-imports
-    if any(u.get("user_name") == _ADMIN_USERNAME for u in users._docs):
-        return
-    password_hash = bcrypt.hashpw(_ADMIN_PASSWORD.encode(), bcrypt.gensalt()).decode()
-    from datetime import UTC, datetime
-    users._docs.append({
-        "user_id": "admin-user-id-fixed",
-        "user_name": _ADMIN_USERNAME,
-        "email": "admin@test.com",
-        "password_hash": password_hash,
-        "created_at": datetime.now(UTC),
-        "is_admin": True,
-    })
-
-
-def _seed_admin_token(token: str):
-    h = hashlib.sha256(token.encode()).hexdigest()
-    key = f"auth:admin_token:{h}"
-    _fake_redis._store[key] = json.dumps(_ADMIN_USERNAME)
-    _fake_redis._expires[key] = time.monotonic() + 86400
-
-
-_seed_admin()
-_seed_admin_token(_ADMIN_TOKEN)
-_seed_admin_token(_LOGOUT_TOKEN)
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def admin_cookies():
-    return {"admin_session": _ADMIN_TOKEN}
+seed_admin_session(_LOGOUT_TOKEN)
 
 
 def auth_headers(token):
@@ -102,7 +53,7 @@ def test_post_login_no_colon_in_decoded(client):
 
 
 def test_post_login_wrong_password(client):
-    response = client.post("/admin/login", data={"credentials": b64(f"{_ADMIN_USERNAME}:wrongpassword")})
+    response = client.post("/admin/login", data={"credentials": b64(f"{ADMIN_USERNAME}:wrongpassword")})
     assert response.status_code == 200
     assert b"invalid" in response.content.lower()
 
@@ -127,7 +78,7 @@ def test_post_login_unknown_user(client):
 def test_post_login_admin_success(client):
     response = client.post(
         "/admin/login",
-        data={"credentials": b64(f"{_ADMIN_USERNAME}:{_ADMIN_PASSWORD}")},
+        data={"credentials": b64(f"{ADMIN_USERNAME}:{ADMIN_PASSWORD}")},
         follow_redirects=False,
     )
     assert response.status_code == 302
@@ -155,7 +106,7 @@ def test_get_admin_index_authenticated(client):
 # ---------------------------------------------------------------------------
 
 def test_get_admin_logout_clears_session(client):
-    # Use the dedicated logout token so the main _ADMIN_TOKEN is unaffected
+    # Use the dedicated logout token so the main ADMIN_TOKEN is unaffected
     response = client.get(
         "/admin/logout",
         cookies={"admin_session": _LOGOUT_TOKEN},
@@ -600,62 +551,63 @@ def test_admin_create_throw_rejects_a_score_invalid_for_the_ruleset(client, auth
 
 
 # ---------------------------------------------------------------------------
-# POST /admin/create/player  (JSON API)
+# Players belong to an Event, so the panel has no players collection
 # ---------------------------------------------------------------------------
 
-def test_admin_create_player_json_unauthenticated(client):
-    response = client.post("/admin/create/player", json={"player_name": "New Player"})
-    assert response.status_code == 401
+@pytest.mark.parametrize("method", ["PATCH", "DELETE"])
+def test_admin_players_is_not_a_collection(client, method):
+    response = client.request(method, "/admin/players/some-player-id", json={"player_name": "Alice"}, cookies=admin_cookies())
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Unknown collection"}
 
 
-def test_admin_create_player_json_success(client):
-    response = client.post(
-        "/admin/create/player",
-        json={"player_name": "Admin Created Player"},
+def test_admin_players_has_no_detail_page(client):
+    response = client.get("/admin/players/some-player-id", cookies=admin_cookies())
+    assert response.status_code == 404
+    assert "Unknown collection: players" in response.text
+
+
+def test_admin_cannot_create_a_player_outside_an_event(client):
+    response = client.post("/admin/create/player", json={"player_name": "Alice"}, cookies=admin_cookies())
+    assert response.status_code in (404, 405)
+
+
+def test_admin_index_does_not_list_or_create_players(client):
+    page = client.get("/admin/", cookies=admin_cookies()).text
+    assert "/admin/players/" not in page
+    assert "New Player" not in page
+    assert "No players found" not in page
+
+
+def test_admin_detail_pages_do_not_link_to_player_pages(client, auth_token):
+    match_id, round_id = _make_match_and_round(client, auth_token)
+    throw_id = client.post(
+        "/admin/create/throw",
+        json={"match_id": match_id, "round_id": round_id, "player_id": "p1", "points": 3},
         cookies=admin_cookies(),
-    )
-    assert response.status_code == 200
-    assert "player_id" in response.json()
-
-
-def test_admin_create_player_json_duplicate(client):
-    client.post(
-        "/admin/create/player",
-        json={"player_name": "Dup Admin Player"},
-        cookies=admin_cookies(),
-    )
-    response = client.post(
-        "/admin/create/player",
-        json={"player_name": "Dup Admin Player"},
-        cookies=admin_cookies(),
-    )
-    assert response.status_code == 400
-    assert "detail" in response.json()
+    ).json()["throw_id"]
+    for path in (f"matches/{match_id}", f"rounds/{round_id}", f"throws/{throw_id}"):
+        response = client.get(f"/admin/{path}", cookies=admin_cookies())
+        assert response.status_code == 200
+        assert "p1" in response.text
+        assert "/admin/players/" not in response.text
 
 
 # ---------------------------------------------------------------------------
 # Auth dependencies and body validation
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("path", ["event", "match", "round", "throw", "player"])
+@pytest.mark.parametrize("path", ["event", "match", "round", "throw"])
 def test_admin_create_json_unauthenticated_beats_validation(client, path):
     response = client.post(f"/admin/create/{path}", json={"nonsense": True})
     assert response.status_code == 401
     assert response.json() == {"detail": "Unauthorized"}
 
 
-@pytest.mark.parametrize("path", ["event", "match", "round", "throw", "player"])
+@pytest.mark.parametrize("path", ["event", "match", "round", "throw"])
 def test_admin_create_json_invalid_body_is_422(client, path):
     response = client.post(f"/admin/create/{path}", json={"nonsense": True}, cookies=admin_cookies())
     assert response.status_code == 422
-
-
-def test_admin_create_player_json_success_and_duplicate(client):
-    body = {"player_name": "admin-json-player"}
-    first = client.post("/admin/create/player", json=body, cookies=admin_cookies())
-    assert first.status_code == 200 and "player_id" in first.json()
-    second = client.post("/admin/create/player", json=body, cookies=admin_cookies())
-    assert second.status_code == 400
 
 
 def test_admin_html_redirects_are_independent_responses(client):

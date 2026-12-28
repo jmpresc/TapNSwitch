@@ -10,6 +10,14 @@ Scoring axe-throwing matches at a venue, from casual play to tournament days, wi
 An account that signs in. It owns its Events, and every Event it runs is visible only to it.
 _Avoid_: Account
 
+**Admin**:
+A User with admin access, who manages other Users in the admin panel.
+_Avoid_: Superuser, operator
+
+**Invite**:
+A single-use link an Admin sends so someone can create a User. It expires if unused.
+_Avoid_: Registration token
+
 **Venue**:
 A User on a paid plan. A Venue has a Floor, Lane TVs, and optionally a booking system such as Checkfront or TripWorks.
 _Avoid_: Location, site
@@ -139,7 +147,7 @@ _Avoid_: Withdrawn
 
 **Removed**:
 A Player taken out of the Event. Their results leave the standings.
-_Avoid_: Withdrawn, deleted
+_Avoid_: Withdrawn, deleted (of a Player)
 
 ### Lanes in play
 

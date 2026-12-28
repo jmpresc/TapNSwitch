@@ -35,7 +35,7 @@ class _AsyncTemplateResponse(Response):
     async def __call__(self, scope, receive, send):
         content = await self.template.render_async(self.context)
         self.body = content.encode("utf-8")
-        self.init_headers()
+        self.headers["content-length"] = str(len(self.body))
         await super().__call__(scope, receive, send)
 
 
@@ -75,7 +75,10 @@ templates = _AsyncJinja2Templates(
     enable_async=True,
 )
 
+# Asked before deleting a User, wherever the admin panel offers it
+templates.env.globals["delete_user_question"] = (
+    "Delete this User and all their Events, Matches and scores? This cannot be undone."
+)
 templates.env.filters["datetimeformat"] = template_filters.datetimeformat
 templates.env.filters["retrieve_x_latest"] = template_filters.retrieve_x_latest
 templates.env.filters["find_related"] = template_filters.find_related
-templates.env.filters["find_player_matches"] = template_filters.find_player_matches

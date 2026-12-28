@@ -14,10 +14,15 @@ Conventions kept from the old scattered ``os.getenv`` calls:
   of ``0``/``false``/``no``.
 """
 import os
+import re
+from ipaddress import ip_network
+from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.origins import origin_of
 
 # STOP/PREP are Checkfront's arrived / about-to-arrive statuses on the floor.
 DEFAULT_ACCEPT_STATUSES = frozenset({"PAID", "CONF", "PEND", "HOLD", "WAIT", "STOP", "PREP"})
@@ -30,6 +35,13 @@ def _csv(raw: str) -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
+def _uri_password(uri: str | None) -> str:
+    """The password in a connection URI, or "" when there is none. Parsed by
+    hand: a MongoDB URI may list several hosts, and this must never raise."""
+    authority = re.split(r"[/?#]", (uri or "").partition("://")[2], maxsplit=1)[0]
+    return unquote(authority.rpartition("@")[0].partition(":")[2])
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_ignore_empty=True, extra="ignore")
 
@@ -39,13 +51,21 @@ class Settings(BaseSettings):
     redis_uri: str | None = None
 
     # App
-    env: str | None = None
+    # "development", or production: any other name gets production's rules.
+    env: str = "development"
     app_name: str | None = None
     log_level: str = "INFO"
     cors_origins: str = ""
     # Public address of the scoring app, for the TV and board links shown in
     # the admin panel (e.g. https://scores.example.com). Unset: paths only.
     app_url: str = ""
+
+    # Proxies whose X-Forwarded-For names the real client, for the rate limits:
+    # comma-separated IPs and CIDRs. Unset: the header is ignored.
+    trusted_proxies: str = ""
+
+    # Bearer token that /metrics requires. Unset: there is no /metrics.
+    metrics_token: str = ""
 
     # First admin, created on startup when no admin exists
     initial_admin_password: str = ""
@@ -56,15 +76,8 @@ class Settings(BaseSettings):
     # e.g. from ``python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"``
     secrets_key: str = ""
 
-    # Checkfront. Each user (venue account) stores its own credentials from the
-    # admin panel. The CHECKFRONT_API_* / CHECKFRONT_WEBHOOK_SECRET variables are
-    # the legacy single-venue setup and only apply to the CHECKFRONT_OWNER user,
-    # who also owns Checkfront events imported before events had owners.
-    checkfront_owner: str = ""
-    checkfront_webhook_secret: str = ""
-    checkfront_api_url: str = ""
-    checkfront_api_key: str = ""
-    checkfront_api_secret: str = ""
+    # How Checkfront Bookings are imported, for every Venue. Credentials aren't
+    # set here: each Venue stores its own in Settings or the admin panel.
     checkfront_api_client_ip: str = "127.0.0.1"
     checkfront_sync_interval_seconds: int = 0
     checkfront_group_mode: str = "session"
@@ -90,6 +103,23 @@ class Settings(BaseSettings):
     def _upper(cls, value: str) -> str:
         return value.upper()
 
+    @field_validator("env")
+    @classmethod
+    def _lower(cls, value: str) -> str:
+        return value.lower()
+
+    @field_validator("trusted_proxies")
+    @classmethod
+    def _addresses(cls, value: str) -> str:
+        """Refuse a typo at startup: ignoring it would put every client behind
+        that proxy under one rate limit."""
+        for proxy in _csv(value):
+            try:
+                ip_network(proxy, strict=False)
+            except ValueError:
+                raise ValueError(f"TRUSTED_PROXIES must list IP addresses or CIDRs, not {proxy!r}") from None
+        return value
+
     @field_validator("checkfront_group_mode")
     @classmethod
     def _group_mode(cls, value: str) -> str:
@@ -107,11 +137,36 @@ class Settings(BaseSettings):
 
     @property
     def is_production(self) -> bool:
-        return self.env == "production"
+        return self.env != "development"
+
+    @property
+    def mongo_password(self) -> str:
+        return _uri_password(self.mongodb_uri)
+
+    @property
+    def redis_password(self) -> str:
+        return _uri_password(self.redis_uri)
+
+    @property
+    def trusted_proxy_list(self) -> list[str]:
+        return _csv(self.trusted_proxies)
 
     @property
     def cors_origin_list(self) -> list[str]:
         return _csv(self.cors_origins)
+
+    @property
+    def production_origins(self) -> list[str | None]:
+        """CORS_ORIGINS, or APP_URL when it is empty, as browsers write them.
+        None stands for an entry that isn't an http(s) origin."""
+        return [origin_of(url) for url in self.cors_origin_list or _csv(self.app_url)]
+
+    @property
+    def allowed_origins(self) -> list[str]:
+        """The origins CORS allows; everyone only in development."""
+        if self.is_production:
+            return [origin for origin in self.production_origins if origin]
+        return self.cors_origin_list or ["*"]
 
     @property
     def player_field_key_list(self) -> list[str]:
@@ -121,10 +176,6 @@ class Settings(BaseSettings):
     def accept_status_set(self) -> set[str]:
         statuses = {part.upper() for part in _csv(self.checkfront_accept_statuses)}
         return statuses or set(DEFAULT_ACCEPT_STATUSES)
-
-    @property
-    def checkfront_api_configured(self) -> bool:
-        return bool(self.checkfront_api_url and self.checkfront_api_key and self.checkfront_api_secret)
 
     @property
     def venue_tz(self) -> ZoneInfo:

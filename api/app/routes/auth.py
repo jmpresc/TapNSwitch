@@ -1,24 +1,28 @@
 
 import base64
 import binascii
-import hashlib
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 
-from app.db.mongo import DB_NAME, MongoClient
+from app.db.mongo import MongoClient
 from app.db.redis import RedisClient
 from app.dependencies import (
     bearer_scheme,
     create_access_token,
+    forget_token,
     get_current_user,
     get_mongo_client,
     get_redis_client,
+    limit_sign_ins,
     rate_limit,
+    replace_access_token,
+    verify_sign_in,
 )
 from app.logger import get_logger
 from app.models.auth import LoginRequest, RegisterRequest, RegisterResponse, TokenResponse
 from app.models.user import User, UserCreate
+from app.repositories.invite_repository import InviteRepository
 from app.repositories.user_repository import UserRepository
 
 logger = get_logger(__name__)
@@ -34,33 +38,31 @@ TOKEN_TTL_SECONDS = 604800
 
 @router.post("/register", response_model=RegisterResponse, dependencies=[Depends(rate_limit(5, 60))])
 async def register(body: RegisterRequest = Body(...), mongo_client: MongoClient = Depends(get_mongo_client)):
+    """Create a User from an Invite, which works once."""
     logger.info("Register attempt")
-    db = await mongo_client.get_database(DB_NAME)
-    # Check if registration token is valid
-    token_doc = await db['registration_tokens'].find_one({"token": body.registration_token})
-    if not token_doc:
-        logger.warning("Invalid registration token")
-        raise HTTPException(status_code=400, detail="Invalid registration token")
-    # Create user — only consume the token after success so failures don't burn it
-    repo = UserRepository(mongo_client)
+    invites = InviteRepository(mongo_client)
+    users = UserRepository(mongo_client)
+    # Claimed before the User is created, so two registrations at once can't share it
+    invite = await invites.claim(body.invite)
+    if not invite or not await users.is_active_admin(invite["created_by"]):
+        logger.warning("Registration refused: unknown, used or expired Invite, or its creator is no longer an Admin")
+        raise HTTPException(
+            status_code=400,
+            detail="This Invite is not valid: it has expired or was already used. Ask for a new Invite.",
+        )
     try:
-        user_create = UserCreate(
-            user_name=body.username,
-            email=body.email,
-            password=body.password,
-            registration_token=body.registration_token
+        user = await users.create_user(
+            UserCreate(user_name=body.username, email=body.email, password=body.password)
         )
-        user = await repo.create_user(user_create)
-        await db['registration_tokens'].delete_one({"token": body.registration_token})
-        logger.info("User registered successfully")
-        return RegisterResponse(
-            user_id=user.user_id,
-            username=user.user_name,
-            email=user.email
-        )
-    except ValueError as e:
+    except Exception as e:
+        # No User came of it, so the Invite can be tried again
+        await invites.restore(invite)
         logger.warning("Registration failed: %s", e)
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        if isinstance(e, ValueError):
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        raise
+    logger.info("User registered successfully")
+    return RegisterResponse(user_id=user.user_id, username=user.user_name, email=user.email)
 
 
 @router.post("/login", response_model=TokenResponse, dependencies=[Depends(rate_limit(10, 60))])
@@ -80,27 +82,31 @@ async def login(body: LoginRequest, mongo_client: MongoClient = Depends(get_mong
 
     username, password = decoded.split(":", 1)
     logger.info("Login attempt")
-    repo = UserRepository(mongo_client)
-    user_id = await repo.verify_user_id(username, password)
-    if not user_id:
+    await limit_sign_ins(username, redis_client)
+    signed_in = await verify_sign_in(username, password, mongo_client, redis_client)
+    if not signed_in:
         logger.warning("Failed login attempt")
         raise HTTPException(status_code=401, detail="Invalid username or password")
 
-    token = await create_access_token(subject=user_id, redis_client=redis_client, expires_seconds=TOKEN_TTL_SECONDS)
+    user_id, epoch = signed_in
+    token = await create_access_token(user_id, epoch, redis_client, TOKEN_TTL_SECONDS)
     logger.info("Login successful")
     return TokenResponse(access_token=token, expires_in=TOKEN_TTL_SECONDS)
 
 
 @router.post("/refresh", response_model=TokenResponse, dependencies=[Depends(rate_limit(10, 60))])
 async def refresh(
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
     current_user: str = Depends(get_current_user),
     redis_client: RedisClient = Depends(get_redis_client),
 ):
     """
-    Issue a fresh token for the authenticated user. The presented token stays
-    valid until its natural expiry so in-flight requests are not broken.
+    Issue a fresh token in place of the presented one, which keeps working for
+    another 60 seconds so a lost reply or an in-flight request is not cut off.
     """
-    token = await create_access_token(subject=current_user, redis_client=redis_client, expires_seconds=TOKEN_TTL_SECONDS)
+    token = await replace_access_token(credentials.credentials, current_user, redis_client, TOKEN_TTL_SECONDS)
+    if token is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
     logger.info("Token refreshed for %s", current_user)
     return TokenResponse(access_token=token, expires_in=TOKEN_TTL_SECONDS)
 
@@ -110,7 +116,7 @@ async def logout(
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
     redis_client: RedisClient = Depends(get_redis_client),
 ):
-    await redis_client.delete(f"auth:token:{hashlib.sha256(credentials.credentials.encode()).hexdigest()}")
+    await forget_token(credentials.credentials, redis_client)
     logger.info("User logged out")
     return {"message": "ok"}
 

@@ -4,15 +4,14 @@ Checkfront and TripWorks have their own clients. Every other system is called
 at the API URL staff saved. The response can be a list, or an object that
 holds the list under a common name (bookings, reservations, data, and so on).
 """
-import ipaddress
-import socket
 from datetime import datetime
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 import httpx
 
 from app.integrations.checkfront.models import CheckfrontBooking
+from app.integrations.public_http import PublicUrlError, public_client
 from app.integrations.tripworks.manifest import manifest_order_to_booking
 from app.logger import get_logger
 
@@ -40,55 +39,29 @@ class BookingFeedError(Exception):
         self.status_code = status_code
 
 
-def _blocked(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-        or not getattr(ip, "is_global", True)
-    )
+_ACCEPT = {"Accept": "application/json"}
 
 
-def assert_public_https(url: str) -> None:
-    """Reject a saved URL that is not https, or that resolves to a private host.
-
-    Staff type this URL, then Test, Sync and the background pull request it.
-    A private, loopback or link-local address must never be fetched.
-    """
-    parsed = urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise BookingFeedError("The booking API URL must start with https://")
-    host = parsed.hostname.strip("[]")
-    try:
-        addresses = [ipaddress.ip_address(host)]
-    except ValueError:
-        try:
-            infos = socket.getaddrinfo(host, None)
-        except socket.gaierror as exc:
-            raise BookingFeedError("The booking API host could not be resolved") from exc
-        addresses = []
-        for info in infos:
-            try:
-                addresses.append(ipaddress.ip_address(info[4][0]))
-            except ValueError:
-                continue
-    if not addresses or any(_blocked(ip) for ip in addresses):
-        raise BookingFeedError("The booking API URL must be a public address")
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parsed = httpx.URL(url)  # as the request reads it, without a default port
+    return parsed.scheme, parsed.host, parsed.port
 
 
-async def _get_public(client: httpx.AsyncClient, url: str, **kwargs) -> httpx.Response:
+async def _get_following(client: httpx.AsyncClient, url: str, *, credentials: dict[str, Any]) -> httpx.Response:
+    """GET ``url`` and any redirects. ``client`` checks the host of each one. The
+    ``credentials`` (request arguments) are the Venue's for ``url``: once a
+    redirect leads to another origin, they are no longer sent."""
+    entered = _origin(url)
     for _ in range(5):
-        assert_public_https(url)
-        response = await client.get(url, follow_redirects=False, **kwargs)
+        response = await client.get(url, follow_redirects=False, **credentials)
         if response.status_code not in _REDIRECTS:
             return response
         location = response.headers.get("location")
         if not location:
             raise BookingFeedError("The booking API redirected without a new URL")
         url = urljoin(url, location)
+        if _origin(url) != entered:
+            credentials = {"headers": _ACCEPT}
     raise BookingFeedError("The booking API redirected too many times")
 
 
@@ -230,7 +203,7 @@ class BookingFeedClient:
         return cls(url=account.api_url, api_key=account.api_key, api_secret=account.api_secret)
 
     def _request_kwargs(self) -> dict[str, Any]:
-        headers = {"Accept": "application/json"}
+        headers = dict(_ACCEPT)
         auth = None
         if self._api_key and self._api_secret:
             auth = (self._api_key, self._api_secret)
@@ -242,8 +215,11 @@ class BookingFeedClient:
         return {"headers": headers, "auth": auth}
 
     async def list_bookings(self) -> list[dict]:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await _get_public(client, self._url, **self._request_kwargs())
+        try:
+            async with public_client() as client:
+                response = await _get_following(client, self._url, credentials=self._request_kwargs())
+        except PublicUrlError as exc:
+            raise BookingFeedError(str(exc)) from exc
         if response.status_code in (401, 403):
             raise BookingFeedError("The booking system refused the API key", status_code=response.status_code)
         if response.status_code >= 400:

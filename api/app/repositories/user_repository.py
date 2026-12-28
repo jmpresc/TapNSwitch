@@ -147,11 +147,10 @@ class UserRepository:
             return User(user_id=user_id, user_name=user_name, email=email, created_at=created_at)
         raise Exception("Failed to create user")
 
-    async def is_admin(self, user_name: str) -> bool:
-        collection = await self._collection()
-
-        user_doc = await collection.find_one({"user_name": user_name}, {"is_admin": 1})
-        return bool(user_doc and user_doc.get("is_admin"))
+    async def is_active_admin(self, user_id: str) -> bool:
+        """Whether ``user_id`` still exists, enabled and with admin access."""
+        doc = await self.get_user_doc(user_id)
+        return bool(doc and doc.get("is_admin") and not doc.get("disabled"))
 
     async def has_any_admin(self) -> bool:
         collection = await self._collection()
@@ -188,6 +187,19 @@ class UserRepository:
     async def set_password(self, user_id: str, password: str) -> bool:
         password_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
         return await self.update_fields(user_id, {"password_hash": password_hash})
+
+    async def change_password(self, user_id: str, current: str, new: str) -> bool:
+        """Replace the password ``current`` with ``new``. False if ``current`` is
+        wrong, or the password was reset by someone else in the meantime."""
+        collection = await self._collection()
+        doc = await collection.find_one({"user_id": user_id}, {"password_hash": 1})
+        if not doc or not bcrypt.checkpw(current.encode(), doc["password_hash"].encode()):
+            return False
+        new_hash = bcrypt.hashpw(new.encode(), bcrypt.gensalt()).decode()
+        result = await collection.update_one(
+            {"user_id": user_id, "password_hash": doc["password_hash"]}, {"$set": {"password_hash": new_hash}},
+        )
+        return result.matched_count == 1
 
     async def count_active_admins(self) -> int:
         collection = await self._collection()

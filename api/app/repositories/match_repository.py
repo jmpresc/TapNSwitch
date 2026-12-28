@@ -59,6 +59,12 @@ class MatchRepository:
         cursor = collection.find({"event_id": event_id}, {"_id": 0, "match_id": 1})
         return [doc["match_id"] async for doc in cursor]
 
+    async def get_match_ids_outside_events(self, owner: str) -> list[str]:
+        """The ids of the Matches ``owner`` has outside any Event."""
+        collection = await self._collection()
+        cursor = collection.find({"owner": owner, "event_id": None}, {"_id": 0, "match_id": 1})
+        return [doc["match_id"] async for doc in cursor]
+
     async def insert_matches(self, docs: list[dict]) -> list[Match]:
         collection = await self._collection()
         await collection.insert_many(docs)
@@ -88,6 +94,12 @@ class MatchRepository:
         if doc:
             logger.info("Match finished: %s", match_id)
         return Match(**doc) if doc else None
+
+    async def start_delete(self, match_id: str) -> bool:
+        """Close the Match to scoring before its delete. False if it is unknown."""
+        collection = await self._collection()
+        result = await collection.update_one({"match_id": match_id}, {"$set": {"is_being_removed": True}})
+        return result.matched_count == 1
 
     async def delete_match(self, match_id: str) -> bool:
         collection = await self._collection()
