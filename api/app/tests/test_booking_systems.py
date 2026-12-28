@@ -4,8 +4,16 @@ from cryptography.fernet import Fernet
 
 from app.db.mongo import DB_NAME
 from app.integrations.tripworks.manifest import manifest_order_to_booking
+from app.tests.conftest import _fake_mongo, _fake_redis
 from app.tests.fakes import _matches_filter
-from app.tests.test_venue_accounts import _fake_mongo, _headers, _new_account
+from app.tests.helpers import account_headers, new_account
+
+
+@pytest.fixture(autouse=True)
+def _no_rate_limits():
+    """These tests sign in a lot; the per-minute limits are tested elsewhere."""
+    for key in [k for k in _fake_redis._counters if k.startswith("rate_limit:")]:
+        del _fake_redis._counters[key]
 
 
 @pytest.fixture
@@ -43,8 +51,8 @@ def test_manifest_row_becomes_a_group_named_for_the_guests():
 
 
 def test_a_venue_types_tripworks_and_imports_todays_manifest(client, secrets_key, monkeypatch):
-    durham = _new_account("durham")
-    headers = _headers(client, durham)
+    durham = new_account("durham")
+    headers = account_headers(client, durham)
 
     saved = client.put("/account/booking", headers=headers, json={
         "system_name": "tripworks",
@@ -91,14 +99,14 @@ def test_a_venue_types_tripworks_and_imports_todays_manifest(client, secrets_key
 
     active = client.get("/event/checkfront/active", headers=headers, params={"date": "2026-12-01"}).json()
     assert event["event_id"] in [row["event_id"] for row in active]
-    other = _headers(client, _new_account("elsewhere"))
+    other = account_headers(client, new_account("elsewhere"))
     hidden = client.get("/event/checkfront/active", headers=other, params={"date": "2026-12-01"}).json()
     assert event["event_id"] not in [row["event_id"] for row in hidden]
 
 
 def test_any_named_booking_system_imports_its_list(client, secrets_key, monkeypatch):
-    venue = _new_account("other-system")
-    headers = _headers(client, venue)
+    venue = new_account("other-system")
+    headers = account_headers(client, venue)
     saved = client.put("/account/booking", headers=headers, json={
         "system_name": "FareHarbor",
         "api_url": "https://api.fareharbor.example/bookings",
@@ -160,8 +168,8 @@ def test_any_named_booking_system_imports_its_list(client, secrets_key, monkeypa
 
 
 def test_typing_checkfront_still_connects_checkfront(client, secrets_key):
-    venue = _new_account("typed-checkfront")
-    headers = _headers(client, venue)
+    venue = new_account("typed-checkfront")
+    headers = account_headers(client, venue)
     saved = client.put("/account/booking", headers=headers, json={
         "system_name": "Checkfront",
         "api_url": "https://venue.checkfront.com/api/3.0",
@@ -176,8 +184,8 @@ def test_typing_checkfront_still_connects_checkfront(client, secrets_key):
 
 
 def test_a_new_url_does_not_keep_the_old_secret(client, secrets_key):
-    venue = _new_account("switch-secret")
-    headers = _headers(client, venue)
+    venue = new_account("switch-secret")
+    headers = account_headers(client, venue)
 
     def stored():
         return next(
@@ -211,8 +219,8 @@ def test_a_new_url_does_not_keep_the_old_secret(client, secrets_key):
 
 
 def test_only_tripworks_drops_a_trailing_rest_path(client, secrets_key):
-    venue = _new_account("rest-path")
-    headers = _headers(client, venue)
+    venue = new_account("rest-path")
+    headers = account_headers(client, venue)
 
     def stored_url():
         doc = next(
@@ -239,8 +247,8 @@ def test_only_tripworks_drops_a_trailing_rest_path(client, secrets_key):
 
 
 def test_sync_reports_the_booking_system_status_as_502(client, secrets_key, monkeypatch):
-    venue = _new_account("upstream-down")
-    headers = _headers(client, venue)
+    venue = new_account("upstream-down")
+    headers = account_headers(client, venue)
     saved = client.put("/account/booking", headers=headers, json={
         "system_name": "TripWorks",
         "api_url": "https://urbanaxesdurham.tripworks.com",
