@@ -8,6 +8,12 @@ from app.db.mongo import DB_NAME
 from app.repositories.user_repository import UserRepository
 from app.tests.fakes import FakeMongoClient
 
+FIRST_ADMIN = {
+    "INITIAL_ADMIN_PASSWORD": "bootstrap-secret",
+    "INITIAL_ADMIN_USERNAME": "firstadmin",
+    "INITIAL_ADMIN_EMAIL": "first@example.com",
+}
+
 
 @pytest.mark.asyncio
 async def test_ensure_initial_admin_skips_without_password():
@@ -27,12 +33,7 @@ async def test_ensure_initial_admin_skips_without_password():
 @pytest.mark.asyncio
 async def test_ensure_initial_admin_creates_once():
     mongo = FakeMongoClient()
-    env = {
-        "INITIAL_ADMIN_PASSWORD": "bootstrap-secret",
-        "INITIAL_ADMIN_USERNAME": "firstadmin",
-        "INITIAL_ADMIN_EMAIL": "first@example.com",
-    }
-    with patch.dict(os.environ, env):
+    with patch.dict(os.environ, FIRST_ADMIN):
         await ensure_initial_admin(mongo)
         await ensure_initial_admin(mongo)
 
@@ -61,3 +62,15 @@ async def test_ensure_initial_admin_skips_when_admin_exists():
     users = mongo._get_or_create(DB_NAME, "users")
     assert len(users._docs) == 1
     assert users._docs[0]["user_name"] == "existing"
+
+
+@pytest.mark.asyncio
+async def test_ensure_initial_admin_creates_one_when_no_user_is_an_admin():
+    mongo = FakeMongoClient()
+    await UserRepository(mongo).create_user_admin("venue", "venue@example.com", "pw", is_admin=False)
+
+    with patch.dict(os.environ, FIRST_ADMIN):
+        await ensure_initial_admin(mongo)
+
+    users = mongo._get_or_create(DB_NAME, "users")
+    assert [(d["user_name"], d["is_admin"]) for d in users._docs] == [("venue", False), ("firstadmin", True)]
