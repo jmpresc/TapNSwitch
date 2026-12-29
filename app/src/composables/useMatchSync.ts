@@ -6,13 +6,15 @@
 // Breaker), plus any saves still waiting in the outbox, when it is opened.
 // Casual matches (no MatchContext) never touch the server.
 
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   apiErrorMessage,
+  errorStatus,
   finishMatch,
   getMatch,
   getRoundsByMatch,
   getThrows,
+  reopenMatch,
   type ApiThrow,
   type ApiTieBreakerAttempt,
 } from '../api'
@@ -28,7 +30,12 @@ export function useMatchSync(context: () => MatchContext | null) {
   const localError = ref('')
   // The Match could not be loaded: its board must not be scored
   const loadFailed = ref(false)
+  // The Match was deleted, on its own or with its Event: nothing left to retry
+  const gone = ref(false)
   const finishing = ref(false)
+  const reopening = ref(false)
+  // The Match is finished on the server: its scores can be edited, but it takes no new Round
+  const finished = ref(false)
 
   // Deliver saves left waiting from before a reload
   throwOutbox.resume()
@@ -48,13 +55,21 @@ export function useMatchSync(context: () => MatchContext | null) {
     roundIdBySeq.value = {}
     localError.value = ''
     loadFailed.value = false
+    finished.value = context()?.isFinished ?? false
+    gone.value = false
+  }
+
+  function markGone() {
+    gone.value = true
+    loadFailed.value = true
+    localError.value = 'This Match was deleted, or its Event was. Its scores can no longer be saved.'
   }
 
   function ensureRound(seq: number): Promise<void> {
     const ctx = context()
     if (!ctx || roundIdBySeq.value[seq]) return Promise.resolve()
     // Finished matches can't grow new rounds — only existing ones are editable
-    if (ctx.isFinished) return Promise.resolve()
+    if (finished.value) return Promise.resolve()
     const id = matchId.value
     return throwOutbox.roundFor(id, seq, ctx.player1Id, ctx.player2Id).then(roundId => {
       if (matchId.value === id) roundIdBySeq.value = { ...roundIdBySeq.value, [seq]: roundId }
@@ -65,6 +80,7 @@ export function useMatchSync(context: () => MatchContext | null) {
   function startRoundInBackground(seq: number, message: string) {
     ensureRound(seq).catch(e => {
       console.error(`Failed to start round ${seq} of match ${matchId.value}`, e)
+      if (errorStatus(e) === 404) return markGone()
       localError.value = message
     })
   }
@@ -108,6 +124,16 @@ export function useMatchSync(context: () => MatchContext | null) {
     throwOutbox.enqueue({ kind: 'tieBreakerSubmit', tieBreakerAttempt: attempt, ...newThrow(ctx, entry, player) })
   }
 
+  /** Save the new score of a Tie Breaker throw, which keeps the old one's id. */
+  function saveTieBreakerEdit(entry: ScoreEntry, oldEntry: ScoreEntry) {
+    if (!context() || !oldEntry.throwId) return
+    entry.throwId = oldEntry.throwId
+    throwOutbox.enqueue({
+      kind: 'tieBreakerEdit', matchId: matchId.value, throwId: entry.throwId,
+      points: entry.value, clutch: !!entry.clutch, drop: !!entry.drop,
+    })
+  }
+
   /** Delete a cleared score's throw. */
   function removeThrow(old: Slot | undefined) {
     if (!context() || !old?.throwId) return
@@ -136,12 +162,14 @@ export function useMatchSync(context: () => MatchContext | null) {
       const map: Record<number, string> = {}
       for (const r of rounds) map[r.sequence] = r.round_id
       roundIdBySeq.value = map
+      finished.value = match.is_finished
       throwOutbox.rememberRounds(ctx.matchId, map)
       const shown = throwOutbox.overlay(ctx.matchId, throws, map)
       const tieBreaker = throwOutbox.overlayTieBreaker(ctx.matchId, match.tie_breaker ?? [])
       liveRound = restore(shown.throws, shown.roundIdBySeq, tieBreaker)
     } catch (e) {
       console.error(`Failed to load match ${ctx.matchId} from the server`, e)
+      if (errorStatus(e) === 404) return markGone()
       loadFailed.value = true
       localError.value = 'Could not load this Match from the server.'
       return
@@ -165,10 +193,44 @@ export function useMatchSync(context: () => MatchContext | null) {
       return true
     } catch (e) {
       console.error(`Failed to finish match ${matchId.value}`, e)
-      localError.value = apiErrorMessage(e, 'Failed to finish the match.')
+      if (errorStatus(e) === 404) markGone()
+      else localError.value = apiErrorMessage(e, 'Failed to finish the match.')
       return false
     } finally {
       finishing.value = false
+    }
+  }
+
+  // An edit can leave a finished Match needing a Tie Breaker, and the server
+  // then Reopens it (settle_edited_match). A later edit may give it a winner
+  // again without finishing it, so ask the server rather than work it out here.
+  watch(unsavedCount, async (now, before) => {
+    if (now > 0 || !before || !finished.value) return
+    const id = matchId.value
+    try {
+      const match = await getMatch(id)
+      if (matchId.value === id && !match.is_finished) finished.value = false
+    } catch (e) {
+      console.error(`Failed to check whether match ${id} is still finished`, e)
+      if (matchId.value !== id) return
+      if (errorStatus(e) === 404) markGone()
+      else localError.value = 'Could not check this Match on the server. Open it again to see whether it is finished.'
+    }
+  })
+
+  /** Put the finished Match back into play, its scores kept. A refusal shows the server's reason. */
+  async function reopen() {
+    reopening.value = true
+    localError.value = ''
+    try {
+      await reopenMatch(matchId.value)
+      finished.value = false
+    } catch (e) {
+      console.error(`Failed to reopen match ${matchId.value}`, e)
+      if (errorStatus(e) === 404) markGone()
+      else localError.value = apiErrorMessage(e, 'Failed to reopen the match.')
+    } finally {
+      reopening.value = false
     }
   }
 
@@ -186,17 +248,22 @@ export function useMatchSync(context: () => MatchContext | null) {
     syncError,
     refusals,
     loadFailed,
+    gone,
     unsavedCount,
     finishing,
+    reopening,
+    finished,
     isUnsaved,
     clear,
     ensureRound,
     startRoundInBackground,
     saveThrow,
     saveTiebreakThrow,
+    saveTieBreakerEdit,
     removeThrow,
     load,
     finish,
+    reopen,
     leave,
   }
 }

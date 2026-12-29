@@ -8,6 +8,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
+from pymongo.errors import DuplicateKeyError
 
 from app.db.mongo import DB_NAME
 from app.db.redis import RedisClient
@@ -42,7 +43,7 @@ from app.repositories.round_repository import RoundRepository
 from app.repositories.throw_repository import ThrowRepository
 from app.repositories.user_repository import UserRepository
 from app.routes.account import update_account
-from app.services import booking_accounts, cascade, checkfront_accounts
+from app.services import booking_accounts, cascade, checkfront_accounts, players_lock
 from app.services.floors import delete_floor, get_floor, regenerate_lane
 from app.services.lane_status import tv_idle_minutes
 from app.services.match_guards import require_valid_throw
@@ -196,8 +197,8 @@ _COLLECTION_ID_FIELD = {
 _PATCH_ALLOWLIST: dict[str, set[str]] = {
     "events":  {"event_name", "start_timestamp", "is_locked", "locked_by", "locked_at", "is_finished", "finished_at"},
     "matches": {"event_id", "player_1_id", "player_2_id", "sequence", "is_locked", "locked_by", "locked_at", "is_finished", "finished_at"},
-    "rounds":  {"match_id", "player_1_id", "player_2_id", "sequence", "is_locked", "locked_by", "locked_at"},
-    "throws":  {"match_id", "round_id", "player_id", "event_id", "points", "clutch_called", "is_premier", "is_drop", "timestamp"},
+    "rounds":  {"match_id", "player_1_id", "player_2_id", "sequence"},
+    "throws":  {"match_id", "round_id", "player_id", "event_id", "points", "clutch_called", "is_drop", "timestamp"},
     # user_name is not editable: events and lanes belong to it
     # Events, floors and tokens refer to users by id, so the name can change
     "users":   {"user_name", "email", "venue_name"},
@@ -348,6 +349,8 @@ async def admin_create_throw(
     match = await MatchRepository(mongo_client).get_match(body.match_id)
     ruleset = match.ruleset if match else DEFAULT_RULESET
     require_valid_throw(ruleset, body)
+    if match:
+        await players_lock.lock_for_throw(mongo_client, match)
     result = await ThrowRepository(mongo_client).submit_throw(body)
     if result:
         return JSONResponse(status_code=200, content={"throw_id": result["throw_id"]})
@@ -399,7 +402,11 @@ async def patch_admin_doc(
                 pass
 
     db_collection = await mongo_client.get_collection(DB_NAME, collection)
-    result = await db_collection.update_one({id_field: doc_id}, {"$set": body})
+    try:
+        result = await db_collection.update_one({id_field: doc_id}, {"$set": body})
+    except DuplicateKeyError:
+        # Say, a closed Event put back into play on an Arena another Event has now
+        return JSONResponse(status_code=409, content={"detail": "Another document already has one of these values"})
     if result.matched_count == 0:
         return JSONResponse(status_code=404, content={"detail": "Document not found"})
     return JSONResponse(status_code=200, content={"updated": result.modified_count})

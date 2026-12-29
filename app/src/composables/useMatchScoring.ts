@@ -18,9 +18,11 @@ import {
   isPadDisabled,
   isRoundOver,
   isTiebreakActive,
+  isTiebreakThrowEditable,
   newTiebreak,
   placeScore,
   recordTiebreakThrow,
+  replaceTiebreakThrow,
   resolveTiebreakAttempt,
   restoreMatch,
   restoreTiebreak,
@@ -50,6 +52,9 @@ export interface ScoringProps {
   ruleset: Ruleset
 }
 
+/** Two taps this close together are one double tap, on the pads. */
+export const DOUBLE_TAP_MS = 350
+
 export function useMatchScoring(props: ScoringProps, sync: MatchSync) {
   const currentRound = ref(1)
   const scores1 = ref<Slot[]>(emptyRound())
@@ -63,10 +68,13 @@ export function useMatchScoring(props: ScoringProps, sync: MatchSync) {
   const displayRound = computed(() => viewedRound.value ?? currentRound.value)
 
   // --- Tie breaker state ---------------------------------------------------
-  const tiebreakActive = computed(() => isTiebreakActive(tiebreak.value))
+  // The tie breaker as long as the match is level. A round edit that splits the
+  // match sets it aside, its attempts kept, until another edit levels it again.
+  const tiebreakInPlay = computed(() => (levelOnRounds.value ? tiebreak.value : null))
+  const tiebreakActive = computed(() => isTiebreakActive(tiebreakInPlay.value))
   // The tie breaker plays out in the main score grid rather than a separate box,
   // unless the user has stepped away to review an earlier round.
-  const showTiebreak = computed(() => !!tiebreak.value && !viewedRound.value)
+  const showTiebreak = computed(() => !!tiebreakInPlay.value && !viewedRound.value)
   const tiebreakInProgress = computed(() => showTiebreak.value && !tiebreak.value?.winner)
 
   // --- What the grid shows -------------------------------------------------
@@ -112,6 +120,12 @@ export function useMatchScoring(props: ScoringProps, sync: MatchSync) {
 
   // Over when every axe is thrown, or (Out of Reach) one side can't catch up
   const roundComplete = computed(() => isRoundOver(scores1.value, scores2.value, options.value, props.ruleset))
+  // The round on display (live, or under review) is over
+  const displayRoundOver = computed(() =>
+    viewedScores.value
+      ? isRoundOver(viewedScores.value.scores1, viewedScores.value.scores2, options.value, props.ruleset)
+      : roundComplete.value
+  )
   const throws1 = computed(() => throwCount(scores1.value))
   const throws2 = computed(() => throwCount(scores2.value))
   const player1Disabled = computed(() => throws1.value > throws2.value)
@@ -145,35 +159,55 @@ export function useMatchScoring(props: ScoringProps, sync: MatchSync) {
   // tie (rounds and totals level) stands, except in the bracket, which needs a winner
   const usesTiebreak = computed(() => options.value.tiebreakers || !!props.matchContext?.bracket)
 
-  const needsTiebreak = computed(() =>
-    usesTiebreak.value && gameOver.value && overallWinner.value === 'tie' && !props.matchContext?.isFinished
+  // Level, with every round over (a throw may have been deleted from a past
+  // one): the match goes to the tie breaker. The API's why_no_tie_breaker.
+  const levelOnRounds = computed(() =>
+    usesTiebreak.value && gameOver.value && overallWinner.value === 'tie'
+    && completedRounds.value.every(r => isRoundOver(r.scores1, r.scores2, options.value, props.ruleset))
   )
+
+  const needsTiebreak = computed(() => levelOnRounds.value && !sync.finished.value)
 
   // The game's winner once it's over — the tie breaker's winner when the rounds
   // ended level, otherwise whoever took more rounds. Null until the game ends.
   const gameWinner = computed(() =>
-    tiebreak.value?.winner ? playerName(tiebreak.value.winner)
+    tiebreakInPlay.value?.winner ? playerName(tiebreakInPlay.value.winner)
     : overallWinner.value !== 'tie' ? overallWinner.value
     : null
   )
 
   // A tied game cannot be finished until the tie breaker settles it
-  const tieUnresolved = computed(() =>
-    usesTiebreak.value && gameOver.value && overallWinner.value === 'tie' && !tiebreak.value?.winner
-  )
+  const tieUnresolved = computed(() => levelOnRounds.value && !tiebreakInPlay.value?.winner)
 
   // --- Pads -----------------------------------------------------------------
   const padState = computed<PadState>(() => ({
     ghostSide: ghostSide.value,
     selected: selected.value,
     reviewing: !!viewedRound.value,
-    tiebreak: tiebreak.value,
+    roundOver: displayRoundOver.value,
+    tiebreak: tiebreakInPlay.value,
     throws1: throws1.value,
     throws2: throws2.value,
   }))
   // A Match that failed to load can't be scored: its board isn't what the server has
   const padDisabled = (player: PlayerSide) => sync.loadFailed.value || isPadDisabled(player, padState.value)
-  const clutchAvailable = (player: PlayerSide) => isClutchAvailable(player, padState.value)
+  const clutchAvailable = (player: PlayerSide) => isClutchAvailable(player, padState.value, props.ruleset)
+
+  /** How many throws each player has in the round or tie breaker on display. */
+  const shownThrows = computed(() => ({ p1: throwCount(displayScores1.value), p2: throwCount(displayScores2.value) }))
+
+  /**
+   * Whose throw comes next in the round or tie breaker on display: whoever has
+   * thrown less, else the player on the left. In a ghost match, always the
+   * player. Null when it is over.
+   */
+  const nextThrower = computed<PlayerSide | null>(() => {
+    if (ghostSide.value) return ghostSide.value === 1 ? 2 : 1
+    if (showTiebreak.value ? !tiebreakActive.value : displayRoundOver.value) return null
+    const { p1, p2 } = shownThrows.value
+    if (p1 !== p2) return p1 < p2 ? 1 : 2
+    return sidesSwapped.value ? 2 : 1
+  })
 
   // --- Actions --------------------------------------------------------------
   // A Tie Breaker restored from the server carries on where it was: its next
@@ -191,6 +225,17 @@ export function useMatchScoring(props: ScoringProps, sync: MatchSync) {
     sync.saveTiebreakThrow(entry, player, attempt)
     saveGhostAnswer(player, { tiebreak: tb }, (ghostEntry, ghost) => sync.saveTiebreakThrow(ghostEntry, ghost, attempt))
     resolveTiebreakAttempt(tb, props.ruleset)
+    selected.value = null // it may have been in an attempt that is now an earlier one
+  }
+
+  /** Replace the selected throw of the latest tie breaker attempt. */
+  function correctTiebreakThrow(player: PlayerSide, payload: ScorePayload) {
+    const tb = tiebreak.value
+    if (!tb) return
+    const entry: ScoreEntry = { value: payload.points, clutch: !!payload.clutch, drop: !!payload.drop }
+    const previous = replaceTiebreakThrow(tb, player, entry, props.ruleset)
+    if (previous) sync.saveTieBreakerEdit(entry, previous)
+    selected.value = null
   }
 
   function applyScore(player: PlayerSide, payload: ScorePayload) {
@@ -216,12 +261,20 @@ export function useMatchScoring(props: ScoringProps, sync: MatchSync) {
     if (entry) save(entry, g)
   }
 
+  // When a placed score was last replaced: the second tap of a double tap then
+  // finds nothing selected, and must not enter a new throw
+  let replacedAt = 0
+
   // The score panels do double duty: during a tie breaker they record the
   // sudden-death throws; otherwise they score the round on display.
   function score(player: PlayerSide, payload: ScorePayload) {
-    if (sync.loadFailed.value) return
-    if (tiebreakActive.value && !viewedRound.value && !selected.value) tiebreakScore(player, payload)
-    else applyScore(player, payload)
+    if (padDisabled(player)) return
+    const replacing = selected.value?.player === player
+    if (!replacing && Date.now() - replacedAt < DOUBLE_TAP_MS) return
+    replacedAt = replacing ? Date.now() : 0
+    if (!showTiebreak.value) applyScore(player, payload)
+    else if (replacing) correctTiebreakThrow(player, payload)
+    else if (tiebreakActive.value) tiebreakScore(player, payload)
   }
 
   function clearScore(player: PlayerSide, index: number) {
@@ -248,9 +301,21 @@ export function useMatchScoring(props: ScoringProps, sync: MatchSync) {
     viewedRound.value = roundNum === currentRound.value ? null : roundNum
   }
 
-  // Score cell helpers
+  // A tie-break throw can be corrected in the latest attempt, until the match
+  // is finished; the ghost's never
+  function canCorrectTiebreak(player: PlayerSide, index: number) {
+    return !sync.finished.value && player !== ghostSide.value
+      && !!tiebreak.value && isTiebreakThrowEditable(tiebreak.value, player, index)
+  }
+
+  /** Select a placed score to replace or delete, or deselect it. */
   function selectScore(player: PlayerSide, index: number) {
-    if (showTiebreak.value) return // tie-break throws aren't individually editable
+    replacedAt = 0
+    if (isSelected(player, index)) {
+      selected.value = null
+      return
+    }
+    if (showTiebreak.value && !canCorrectTiebreak(player, index)) return
     selected.value = { player, index }
   }
 
@@ -330,6 +395,10 @@ export function useMatchScoring(props: ScoringProps, sync: MatchSync) {
     tieUnresolved,
     padDisabled,
     clutchAvailable,
+    ghostSide,
+    selected,
+    shownThrows,
+    nextThrower,
     // actions
     score,
     startTiebreak,

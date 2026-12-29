@@ -11,7 +11,7 @@ from app.repositories.match_repository import MatchRepository
 from app.repositories.round_repository import RoundRepository
 from app.repositories.throw_repository import ThrowRepository
 from app.services.errors import ConflictError
-from app.services.match_decided import why_undecided
+from app.services.match_decided import needs_tie_breaker, why_undecided
 from app.services.tournament import compute_match_winner
 
 logger = get_logger(__name__)
@@ -69,7 +69,7 @@ async def require_winner_kept(mongo_client: MongoClient, match: Match, change: C
 
 async def require_decided(mongo_client: MongoClient, match: Match) -> None:
     """Refuse to finish ``match`` (409) until it is decided (``why_undecided``),
-    under its Event's Out of reach and Play all rounds settings."""
+    under its Event's Out of reach, Play all rounds and Tie breaker settings."""
     rounds = await RoundRepository(mongo_client).get_rounds_by_match(match.match_id)
     throws = await ThrowRepository(mongo_client).get_throws_by_criteria(ThrowsGet(match_id=match.match_id))
     event = await event_of(mongo_client, match)
@@ -77,9 +77,31 @@ async def require_decided(mongo_client: MongoClient, match: Match) -> None:
         match, rounds, throws,
         out_of_reach=event.out_of_reach if event else False,
         play_all_rounds=event.play_all_rounds if event else True,
+        tiebreakers=event.tiebreakers if event else True,
     )
     if reason:
         raise ConflictError(reason)
+
+
+async def settle_edited_match(mongo_client: MongoClient, match_id: str, holder: str) -> None:
+    """After a score of a finished Match changed: recompute its winner
+    (``update_match_winner``), or Reopen it for ``holder`` when the change
+    leaves it needing a Tie Breaker."""
+    match_repo = MatchRepository(mongo_client)
+    match = await match_repo.get_match(match_id)
+    if not match:
+        return
+    rounds = await RoundRepository(mongo_client).get_rounds_by_match(match_id)
+    throws = await ThrowRepository(mongo_client).get_throws_by_criteria(ThrowsGet(match_id=match_id))
+    event = await event_of(mongo_client, match)
+    level = needs_tie_breaker(
+        match, rounds, throws,
+        out_of_reach=event.out_of_reach if event else False,
+        tiebreakers=event.tiebreakers if event else True,
+    )
+    if level and await match_repo.reopen_match(match_id, holder):
+        return
+    await update_match_winner(mongo_client, match_id)
 
 
 async def update_match_winner(mongo_client: MongoClient, match_id: str) -> str | None:
@@ -111,10 +133,21 @@ async def _advance(match_repo: MatchRepository, match: Match, winner: str) -> No
         logger.info("Advanced %s to bracket round %d", winner, match.bracket_round + 1)
 
 
+async def _place_winner(match_repo: MatchRepository, match: Match) -> None:
+    """Advance a finished Bracket Match's winner if an earlier run stopped
+    before placing them in the next Bracket Match."""
+    if not match.winner_id or match.bracket_round is None:
+        return
+    next_match = await match_repo.get_bracket_match(match.event_id, match.bracket_round + 1, match.bracket_slot // 2)
+    if next_match and (next_match.player_1_id, next_match.player_2_id)[match.bracket_slot % 2] is None:
+        await _advance(match_repo, match, match.winner_id)
+
+
 async def resolve_walkovers(mongo_client: MongoClient, event: Event) -> None:
     """Decide every bracket match that is waiting on someone who left or was
     removed: the opponent goes through. If both are gone, one is advanced
-    anyway so whoever they would have met next gets the walkover."""
+    anyway so whoever they would have met next gets the walkover. Safe to run
+    again: a winner saved but not yet placed is placed then."""
     gone = set(event.player_ids("left", "removed"))
     if not gone:
         return
@@ -124,10 +157,13 @@ async def resolve_walkovers(mongo_client: MongoClient, event: Event) -> None:
         # Re-read: an earlier walkover may have just filled this match
         match = await match_repo.get_match(stale.match_id)
         pair = (match.player_1_id, match.player_2_id)
-        if match.is_finished or not all(pair) or not gone.intersection(pair):
+        if match.is_finished:
+            await _place_winner(match_repo, match)
+            continue
+        if not all(pair) or not gone.intersection(pair):
             continue
         winner = next((p for p in pair if p not in gone), pair[0])
-        await match_repo.finish_match(match.match_id)
-        await match_repo.set_winner(match.match_id, winner)
+        if not await match_repo.finish_match(match.match_id, winner):
+            continue  # finished by a Client meanwhile
         await _advance(match_repo, match, winner)
         logger.info("Walkover in match %s of event %s", match.match_id, event.event_id)

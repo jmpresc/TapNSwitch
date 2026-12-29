@@ -62,11 +62,11 @@ As a user I want a Lane TV that shows only the match (names on the correct sides
   - The booking search and Sync only show in Menu for a Venue with a booking system set up.
   - A Lane TV is a deep link locked to one Lane by the Lane's UUID (`/#/tv/{lane uuid}`); it waits for the API to push the Lane's state.
   - Editing the Floor leaves the links and TVs of the Lanes it keeps untouched; a Lane TV only shows "link was replaced" when its link is regenerated or its Lane removed, not after a momentary failed lookup.
-  - A User with no Venue name set gets no name on their Lane TVs; the name they sign in with is never shown on a public screen. (Agreed December 2026, not built yet.)
+  - A User with no Venue name set gets no name on their Lane TVs; the name they sign in with is never shown on a public screen.
   - The Lane TV has its own style, legible from 10-15 ft: the score only, no scoring buttons.
   - Both the Lane TV and the scoring screen show what is On Deck on that Lane.
   - When an Event is put on one or more Arenas, its matches are dealt onto those Arenas' Lanes, so each Lane has a fixed Lane Queue.
-    - Matches already dealt keep their Lane. New ones (the next Swiss Round, late entrants, the Bracket) each go to the shortest Lane Queue, counting a Match being thrown. Only changing the Event's Arenas deals them all again. (Agreed December 2026, not built yet.)
+    - Matches already dealt keep their Lane. New ones (the next Swiss Round, late entrants, the Bracket) each go to the shortest Lane Queue, counting a Match being thrown. Only changing the Event's Arenas deals them all again.
   - With nothing being thrown, the Lane TV shows "Waiting for match"; it goes back to that after the Venue's Lane TV timeout (default an hour) without a score.
   - The scoring Client publishes to the Lane its match was dealt onto; there is no lane picker on the scoreboard.
 As a user I want the ability to add Players to an event. 
@@ -88,11 +88,13 @@ As a user I want to edit a Player from an "Edit" button, even mid-event:
   - Left Early keeps their scores in the standings; Removed takes them out of the standings
   - Either way opponents keep their scores, unthrown Pool Play matches become Ghost Matches, and Bracket opponents advance
   - A Pool Play Match already partly thrown stays as it is: Staff enter scores for the Player who left so it can be finished
-  - Adding the name of a Removed Player asks whether to bring them back with their scores or add a new Player. (Agreed December 2026, not built yet.)
-  - In a Tournament with Swiss Pool Play, the Players are locked from the first Throw of Swiss Round 1 until Staff press Generate Scores. (Agreed December 2026, not built yet.)
+  - Adding the name of a Removed Player asks whether to bring them back with their scores or add a new Player. If several Removed Players share the name, each is listed with their scores to pick from.
+  - In a Tournament with Swiss Pool Play, the Players are locked from the first Throw of Swiss Round 1 until Staff press Generate Scores.
     - While locked, nobody can be added (by hand or from a Booking), leave early, be removed or be brought back. Renaming and Late still work.
     - A Player who goes home stays in the pairings, and Staff enter their scores.
-    - After Generate Scores, Left Early and Removed work again, so a Player who has gone can be taken out before the Bracket is seeded. Adding stays closed.
+    - After Generate Scores, Left Early and Removed work again, so a Player who has gone can be taken out before the Bracket is seeded, or brought back. Adding someone new stays closed.
+    - Editing a score after Generate Scores doesn't lock the Players again. Pairing another Swiss Round does, until Generate Scores is pressed again.
+    - A first Throw entered by mistake doesn't lock them for good: deleting it, while it is the only one, unlocks them.
     - Standard Events and Round Robin Tournaments are never locked.
 As a user I want Pool Play built automatically for the Event's Players:
   - Default Format is Round Robin (everyone plays everyone once)
@@ -105,14 +107,14 @@ As a user I want Pool Play built automatically for the Event's Players:
     - Someone added to a Standard Event mid-Swiss plays from the current Swiss Round on, with no catch-up Matches.
     - The next Swiss Round is only paired when Staff press "Pair Swiss Round N". It takes the place of Generate Scores until the last Swiss Round; if the current Swiss Round still has unfinished matches, ask first.
   - Ability to control how many Swiss Rounds and how many matches for the Event
-  - Default should be 2 matches of 3 rounds per Player (for Swiss: 2 Swiss Rounds), for every new Event, including one made from a Booking. (3 rounds agreed December 2026; still 2 today.)
+  - Default should be 2 matches of 3 rounds per Player (for Swiss: 2 Swiss Rounds), for every new Event, including one made from a Booking. An Event stored without a number of Rounds keeps 2.
   - When a match is completed, move it to the bottom of the list, making it easier to know who is On Deck.
   - If a Player is Late, shuffle their matches to the bottom but before the completed matches.
     - Their matches go to the back of their own Lane Queue; they don't move to another Lane.
   - Ability to go back to previously played matches and rounds within those matches to adjust scoring
   - Users have a manual button to generate final Pool Play scores to allow Staff to go back and edit, if needed
     - Standings are always worked out live from the Matches and Throws. Generate Scores marks Pool Play as done; the standings on Event Detail and on the Board, and the Bracket's seeds, follow any score edited after it.
-    - Generating the scores or the Bracket while Pool Play Matches are unfinished, in either Format, asks first and says how many are left. (Agreed December 2026, not built yet.)
+    - Generating the scores or the Bracket while Pool Play Matches are unfinished, in either Format, asks first and says how many are left.
   - Following the end of Pool Play, a screen should show all Players with their scores, ranked in the Event's Ruleset order (Round Robin and Swiss alike). Tie Breaker attempts count toward none of these. The standings screen and the Board show the columns of that order.
     - IATF:
       - First, match wins (2-0 above 1-1; a level match counts half; a Ghost Match counts like any other match)
@@ -125,7 +127,7 @@ As a user I want Pool Play built automatically for the Event's Players:
       - Then the number of rounds won
       - Then Opponents' Rounds Won (the rounds won by the Player's Pool Play opponents, added up), more is better
       - Lastly, rounds lost, fewer is better (a level round is neither won nor lost)
-    - For Strength of Schedule and Opponents' Rounds Won, an opponent counts once for each finished Match against them, so a rematch counts twice and a Match not finished doesn't count. A Removed opponent still counts with what they had earned. (Agreed December 2026, not built yet.)
+    - For Strength of Schedule and Opponents' Rounds Won, an opponent counts once for each finished Match against them, so a rematch counts twice and a Match not finished doesn't count. A Removed opponent still counts with what they had earned.
     - Then by name, so the order is always stable
   - The Bracket is seeded in the same order.
   - A manual button to generate the single elimination Bracket
@@ -144,6 +146,7 @@ If a match selected is already Locked by a different Client, a notice should be 
     - Any match in progress is assumed to be locked.  There is no need to tell what client_id has the lock. 
     - It is helpful to know if the Client you are on has the lock.  ( I just don't need to know the UUID ).
   - While a Client holds a match's Lock, no other Client can change the match, its Rounds or its Throws (submit, edit or delete a Throw, add or delete a Round, finish, reopen, change its rounds or delete it) until it takes the match over. Reopening a finished match takes its Lock, as opening one does.
+  - A score change still being saved when another Client takes the match over is not kept.
 If a user is playing an event match, when the match is complete show the events page instead of a new match.
 The event name in the header links back to the event. A refresh returns to the event or match that was on screen.
 While scoring an event match, the header shows the event name and the Lane. The status line under the scores shows who is On Deck on the Lane in place of "Match in Progress" / "Waiting for …"; those stay for Casual Matches or when nothing is queued.
@@ -154,9 +157,10 @@ When a Client picks its next match, favor the matches on its Lane (the Lane it l
   - Matches on other Lanes of the event stay one tap away under "More matches".
 As a user, I have a button to close an event. 
 As a user, by default I don't see closed events.
-As a user, I can delete an Event of mine, open or closed, from Event Detail. (Agreed December 2026, not built yet.)
+As a user, I can delete an Event of mine, open or closed, from Event Detail.
   - It asks twice. The first prompt says how many Matches with scores will be lost for good, and warns if a Match is open on another Client; the second is a final confirm.
-  - Deleting an Event made from a Booking is remembered: Sync and webhooks don't create it again, and the prompt says so.
+  - Deleting an Event made from a Booking is remembered: Sync and webhooks don't create it again, and the prompt says so. Every Booking merged into the Event is remembered, for a year; another Booking for the same session still comes in. The admin panel's delete does the same.
+  - A Client with one of its Matches open says the Match was deleted, and stops trying to save its scores.
 
 Baltimore Floor (keep this simple):
   - 6 Arenas, named by color: red, green, blue, yellow, white, black
@@ -181,21 +185,23 @@ For tournament events the default Format is Swiss (see Tournament below).
 
 As a user, if I select a round, I can update the scores even if the match is finished.
   - If the server refuses an edit (for example, it would change the winner of a Bracket Match whose winner has moved on), the scoring screen shows the server's message and goes back to the score the server has.
-  - Tapping a selected score again deselects it. Only its ✕ deletes the score. (Agreed December 2026, not built yet.)
-  - A finished Match opened on the scoring screen has a Reopen button. It is refused once a Bracket Match's winner has gone through. (Agreed December 2026, not built yet.)
-  - An edit that leaves a finished Match needing a Tie Breaker Reopens it, and the screen offers to start the Tie Breaker. (Agreed December 2026, not built yet.)
-As a user on a portrait iPad or a phone, the pad switches to whoever throws next and shows that Player's name. In a Ghost Match it stays on the Player. (Agreed December 2026, not built yet.)
-A Drop shows as a red "D" on the scoring screen, as on the Lane TV. (Agreed December 2026, not built yet.)
+  - Tapping a selected score again deselects it. Only its ✕ deletes the score, without asking.
+  - A double tap on the pad while a score is selected replaces that score and enters nothing else, and holding a number key enters one score.
+  - Once a Round is over (with *Out of reach* on, maybe before every axe is thrown) it takes no new score. Its scores can still be edited, and if an edit means it is no longer over, the pads work again.
+  - A finished Match opened on the scoring screen has a Reopen button. It is refused once a Bracket Match's winner has gone through, or its Event is closed.
+  - An edit that leaves a finished Match needing a Tie Breaker Reopens it, and the screen offers to start the Tie Breaker.
+As a user on a portrait iPad or a phone, the pad switches to whoever throws next and shows that Player's name. In a Ghost Match it stays on the Player. Selecting a score shows its Player's pad, and Staff can still switch by hand.
+A Drop shows as a red "D" on the scoring screen, as on the Lane TV.
 
 A Match can only be finished once it is decided; the server refuses Finish until then:
   - Every Round it needs is over: every axe thrown, or with *Out of reach* on, one Player can no longer catch up. With *Play all rounds* off, the Match needs Rounds only until one Player has won most of them.
-  - No Tie Breaker attempt is half-thrown.
-  - A Match that goes to a Tie Breaker has been settled by it, in Pool Play and Ghost Matches too. (Agreed December 2026, not built yet.)
+  - A Match that goes to a Tie Breaker has been settled by it, in Pool Play and Ghost Matches too.
   - There is no force-finish. A Player who has to go is marked Left Early or Removed, which turns their unthrown Matches into Ghost Matches.
 
 Scores are saved so venue Wi-Fi can't duplicate, lose or misplace them:
   - The Client names each Throw and Round it creates. Sending the same one again (a retry after a lost answer) stores it once, and a Match never has two Rounds with the same number.
   - Editing a score replaces that Throw's points in one step; it keeps its place, and is checked like a new Throw.
+  - A Throw is refused unless its Round is one of its Match's Rounds and its Player one of its Match's Players (the Ghost counts in its Ghost Match).
   - A score that could not be saved is kept on the Client, survives a reload, and is retried in order until the server has it. It shows an "unsaved" mark until then, and the Match can't be finished while any score is unsaved.
   - The Lane TV shows scores as they are entered, saved or not.
   - A Match that fails to load shows an error and a Try again button, not an empty board that can be scored.
@@ -205,9 +211,9 @@ A match is considered a draw if there are equal rounds taken between Players.  T
 If a match is tied, then there is a Tie Breaker. 
 A Tie Breaker is a single throw for each side. If both sides get a bull, they can go for clutch.
 In a Tie Breaker, if three clutches in a row are missed Players must go back down to hit bulls.  If they both hit their bulls they can go up for clutch again.
-  - A Player may throw without calling Clutch. Level Throws that aren't both called Clutch hits or both 0 leave the count of missed clutches as it is; only both Players hitting a called Clutch resets it. (Agreed December 2026, not built yet.)
-In a Tie Breaker, the latest attempt can be corrected, even when it decided the Match, until the next attempt has a Throw or the Match is finished. Earlier attempts can't. (Agreed December 2026, not built yet.)
-If a Round is edited during a Tie Breaker so the Match is no longer level, the Tie Breaker is set aside: the Match is decided on its Rounds and can be finished. If it becomes level again, the Tie Breaker resumes where it was. (Agreed December 2026, not built yet.)
+  - A Player may throw without calling Clutch. Level Throws that aren't both called Clutch hits or both 0 leave the count of missed clutches as it is; only both Players hitting a called Clutch resets it.
+In a Tie Breaker, the latest attempt can be corrected, even when it decided the Match, until the next attempt has a Throw or the Match is finished. Earlier attempts can't.
+If a Round is edited during a Tie Breaker so the Match is no longer level, the Tie Breaker is set aside: the Match is decided on its Rounds and can be finished. If it becomes level again, the Tie Breaker resumes where it was.
 In a Tie Breaker, this can use the same buttons.  It should also prevent the match from being finished.
 
 Every Match is scored on a Ruleset: **IATF** (the default) or **Urban**. A Match stored without one scores as IATF.
@@ -234,7 +240,7 @@ As Staff I want to load a tournament bracket from an Urban bracket.
 As Staff I want Pool Play generation to deal matches onto that Event's Lanes.
   - Default Format is Swiss (optional Round Robin)
   - Occupied Arenas expand to 2 Lanes each (Red · Lane 1 / Red · Lane 2)
-  - Generated matches rotate across those Lanes
+  - Each generated match goes to the shortest Lane Queue of those Lanes
 As Staff I want to assign Players from that Bracket onto Baltimore Lanes.
   - 6 Arenas, named by color: red, green, blue, yellow, white, black
   - Each Arena has 2 Lanes, so two people can throw at the same time
@@ -243,6 +249,7 @@ As Staff I want the Floor view to show which Bracket match is on which Arena.
 As Staff I want a Board per tournament showing who is On Deck on each Lane, plus standings (`/#/board/{event id}`).
   - Anyone can open the Board link (e.g. on their phone); it is the event id and needs no sign in.
   - Once the Bracket is generated, it replaces the standings on the Board.
+  - A match shows as "Now" only on the Lane it was dealt to, and no longer once it has gone the Venue's Lane TV timeout without a score.
   - Bracket matches are dealt onto the event's Lanes like Pool Play.
 
 ## Splash Page

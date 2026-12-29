@@ -280,6 +280,13 @@ class EventRepository:
         )
         return Event(**doc) if doc else None
 
+    async def move_to_arenas(self, event_id: str, current: list[str], wanted: list[str]) -> Event | None:
+        """Put an open event on ``wanted``. None if it is finished or no longer on
+        ``current``; ``DuplicateKeyError`` if another open event has one of them."""
+        # An event stored before arenas existed has no field and is on none
+        on = {"arena_ids": current} if current else {"arena_ids": {"$in": [[], None]}}
+        return await self.update_event_fields_where(event_id, {**on, "is_finished": False}, {"arena_ids": wanted})
+
     async def set_event_type(
         self, event_id: str, current: EventType, new: EventType, pairing_style: PairingStyle
     ) -> Event | None:
@@ -298,12 +305,38 @@ class EventRepository:
             {"event_type": new, "pairing_style": pairing_style},
         )
 
+    async def lock_players(self, event_id: str) -> None:
+        """Note the first Pool Play Throw of a Swiss Tournament, which locks its
+        Players (``Event.players_locked``). Changes nothing for other Events."""
+        collection = await self._collection()
+        await collection.update_one(
+            {
+                "event_id": event_id,
+                "event_type": "tournament",
+                "pairing_style": {"$in": ["swiss", None]},
+                "players_locked_at": None,
+            },
+            {"$set": {"players_locked_at": datetime.now(UTC)}},
+        )
+
+    async def unlock_players(self, event_id: str) -> None:
+        """Take back ``lock_players`` while Pool Play's scores are not generated."""
+        collection = await self._collection()
+        await collection.update_one(
+            {"event_id": event_id, "standings_generated_at": None}, {"$set": {"players_locked_at": None}},
+        )
+
     async def update_roster(
-        self, event_id: str, change: Callable[[list[RosterPlayer], list[str]], None]
+        self,
+        event_id: str,
+        change: Callable[[list[RosterPlayer], list[str]], None],
+        check: Callable[[Event, list[RosterPlayer]], None] | None = None,
     ) -> Event | None:
         """Apply ``change`` to the roster and late ids in one conditional write.
         The write only applies while ``roster_version`` is what was read, so a
         change from another device makes it retry instead of being lost.
+        ``check`` gets the event as read and the changed roster, and raises to
+        refuse; the write also only applies while the Players' lock is as read.
         ``players`` and ``suggested_arena_count`` are written in step. Returns
         None if the event is missing."""
         collection = await self._collection()
@@ -314,9 +347,16 @@ class EventRepository:
             roster = [p.model_copy(deep=True) for p in event.roster]
             late = list(event.late_players)
             change(roster, late)
+            if check:
+                check(event, roster)
             names = active_names(roster)
             doc = await collection.find_one_and_update(
-                {"event_id": event_id, "roster_version": event.roster_version},
+                {
+                    "event_id": event_id,
+                    "roster_version": event.roster_version,
+                    "players_locked_at": event.players_locked_at,
+                    "standings_generated_at": event.standings_generated_at,
+                },
                 {"$set": {
                     "roster": [p.model_dump() for p in roster],
                     "roster_version": (event.roster_version or 0) + 1,

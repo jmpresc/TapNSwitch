@@ -7,6 +7,7 @@ this module loads and stores what that logic needs. Errors are raised as
 from datetime import UTC, datetime
 
 from app.db.mongo import MongoClient
+from app.db.redis import RedisClient
 from app.logger import get_logger
 from app.models.event import Event, EventType, default_pairing_style
 from app.models.match import Match
@@ -17,13 +18,13 @@ from app.repositories.event_repository import EventRepository, event_type_condit
 from app.repositories.match_repository import MatchRepository
 from app.repositories.throw_repository import ThrowRepository
 from app.services.errors import ConflictError, LockedError, NotFoundError
-from app.services.lane_dealing import deal_onto_lanes
+from app.services.lanes import deal_new_matches
 from app.services.swiss import had_bye, match_wins, pair_round, played_pairs
 from app.services.tournament import (
     GHOST_PLAYER_ID,
     build_bracket_matches,
-    build_group_pairings,
     build_late_entry_pairings,
+    build_round_robin_pairings,
     compute_swiss_standings,
     late_entry_quota,
 )
@@ -134,7 +135,7 @@ async def set_event_type(mongo_client: MongoClient, event_id: str, event_type: E
     raise ConflictError("Matches already generated; the event type can no longer change")
 
 
-async def generate_swiss_matches(mongo_client: MongoClient, event_id: str) -> list[Match]:
+async def generate_swiss_matches(mongo_client: MongoClient, event_id: str, *, redis_client: RedisClient) -> list[Match]:
     """Build the swiss (or round robin) schedule from the roster. Before any
     score is recorded the schedule is rebuilt from scratch; after, only players
     added since get new games."""
@@ -149,7 +150,7 @@ async def generate_swiss_matches(mongo_client: MongoClient, event_id: str) -> li
     now = datetime.now(UTC)
 
     if existing and await swiss_played(mongo_client, event_id, {m.match_id for m in existing}):
-        return await _schedule_late_entrants(repo, match_repo, event, existing, now)
+        return await _schedule_late_entrants(repo, match_repo, redis_client, event, existing, now)
 
     if existing:
         await match_repo.delete_matches_by_event(event_id, match_type="swiss")
@@ -162,9 +163,7 @@ async def generate_swiss_matches(mongo_client: MongoClient, event_id: str) -> li
         )
         swiss_round = 1
     else:
-        pairings = build_group_pairings(
-            event.pairing_style, event.player_ids(), event.late_players, event.swiss_matches_per_player
-        )
+        pairings = build_round_robin_pairings(event.player_ids(), event.late_players)
         docs = swiss_match_docs(event_id, pairings, event.swiss_rounds_per_match, now, ruleset=event.ruleset)
         swiss_round = 0
     matches = await match_repo.insert_matches(docs)
@@ -173,12 +172,13 @@ async def generate_swiss_matches(mongo_client: MongoClient, event_id: str) -> li
     marked = await repo.update_event_fields_where(
         event_id,
         event_type_condition(event.event_type),
-        {"swiss_generated_at": now, "swiss_round": swiss_round, "swiss_standings": None, "standings_generated_at": None},
+        {"swiss_generated_at": now, "swiss_round": swiss_round, "swiss_standings": None,
+         "standings_generated_at": None, "players_locked_at": None},
     )
     if marked is None:
         await match_repo.delete_matches([m.match_id for m in matches])
         raise ConflictError("Event type changed while generating matches; try again")
-    await deal_onto_lanes(mongo_client, event)
+    await deal_new_matches(mongo_client, redis_client, event)
     logger.info("Generated %d swiss matches for event %s", len(matches), event_id)
     return await match_repo.get_matches_by_event(event_id, match_type="swiss")
 
@@ -186,6 +186,7 @@ async def generate_swiss_matches(mongo_client: MongoClient, event_id: str) -> li
 async def _schedule_late_entrants(
     repo: EventRepository,
     match_repo: MatchRepository,
+    redis_client: RedisClient,
     event: Event,
     existing: list[Match],
     now: datetime,
@@ -224,13 +225,15 @@ async def _schedule_late_entrants(
     await repo.update_event_fields(
         event.event_id, {"swiss_standings": None, "standings_generated_at": None}
     )
-    await deal_onto_lanes(repo.mongo_client, event)
+    await deal_new_matches(repo.mongo_client, redis_client, event)
     logger.info("Added %d swiss matches for %d late entrant(s) in event %s",
                 len(added), len(new_players), event.event_id)
     return await match_repo.get_matches_by_event(event.event_id, match_type="swiss")
 
 
-async def pair_next_swiss_round(mongo_client: MongoClient, event_id: str, force: bool = False) -> list[Match]:
+async def pair_next_swiss_round(
+    mongo_client: MongoClient, event_id: str, force: bool = False, *, redis_client: RedisClient,
+) -> list[Match]:
     """Pair the next swiss round from the results so far. Pressed by a coach;
     never automatic. Refused while the current round has unfinished matches
     unless ``force`` (the coach confirmed): those matches stay playable, and
@@ -272,21 +275,26 @@ async def pair_next_swiss_round(mongo_client: MongoClient, event_id: str, force:
     )
     await match_repo.insert_matches(docs)
     await repo.update_event_fields(event_id, {"swiss_standings": None, "standings_generated_at": None})
-    await deal_onto_lanes(mongo_client, claimed)
+    await deal_new_matches(mongo_client, redis_client, claimed)
     logger.info("Paired swiss round %d (%d matches) for event %s", current + 1, len(docs), event_id)
     return await match_repo.get_matches_by_event(event_id, match_type="swiss")
 
 
-async def live_standings(mongo_client: MongoClient, event: Event, swiss_matches: list[Match]) -> list[dict]:
+async def live_standings(
+    mongo_client: MongoClient, event: Event, swiss_matches: list[Match], players: list[str] | None = None,
+) -> list[dict]:
     """Standings worked out from the Matches and Throws as they stand. The one
     place standings are computed: the standings route, Generate Scores and the
     Board all read them through here, never from a stored copy. Ranked in the
-    Event's Ruleset order, so Bracket seeding follows it too."""
+    Event's Ruleset order, so Bracket seeding follows it too. ``players``: whose
+    (default: everyone not Removed)."""
+    if players is None:
+        players = event.player_ids("active", "left")
     if not swiss_matches:
-        return compute_swiss_standings(event.player_ids("active", "left"), [], [], ruleset=event.ruleset)
+        return compute_swiss_standings(players, [], [], ruleset=event.ruleset)
     throws = await ThrowRepository(mongo_client).get_throws_by_criteria(ThrowsGet(event_id=event.event_id))
     return compute_swiss_standings(
-        event.player_ids("active", "left"),
+        players,
         swiss_matches,
         throws,
         {p.player_id: p.name for p in event.roster},
@@ -294,12 +302,27 @@ async def live_standings(mongo_client: MongoClient, event: Event, swiss_matches:
     )
 
 
-async def generate_swiss_standings(mongo_client: MongoClient, event_id: str) -> list[dict]:
+def _require_pool_play_finished(swiss_matches: list[Match]) -> None:
+    """Refuse (409) while a Pool Play Match is unfinished, with how many are
+    left: Staff are asked before going ahead."""
+    left = sum(not m.is_finished for m in swiss_matches)
+    if left:
+        raise ConflictError({
+            "message": f"{left} Pool Play Match{'es' if left != 1 else ''} not finished",
+            "unfinished": left,
+        })
+
+
+async def generate_swiss_standings(mongo_client: MongoClient, event_id: str, force: bool = False) -> list[dict]:
+    """Generate Scores: mark Pool Play as done. Refused while a Pool Play Match
+    is unfinished, unless ``force`` (Staff said to go ahead)."""
     repo = EventRepository(mongo_client)
     event = await get_event_or_404(repo, event_id)
     swiss_matches = await MatchRepository(mongo_client).get_matches_by_event(event_id, match_type="swiss")
     if not swiss_matches:
         raise ConflictError("No swiss matches generated yet")
+    if not force:
+        _require_pool_play_finished(swiss_matches)
     standings = await live_standings(mongo_client, event, swiss_matches)
     await repo.update_event_fields(
         event_id,
@@ -321,13 +344,14 @@ async def get_standings(mongo_client: MongoClient, event_id: str) -> list[dict]:
 
 async def generate_bracket(
     mongo_client: MongoClient, event_id: str, rounds_per_match: int, players: int | None = None,
-    finals_rounds_per_match: int | None = None,
+    finals_rounds_per_match: int | None = None, force: bool = False, *, redis_client: RedisClient,
 ) -> list[Match]:
     """Single elimination for the top ``players`` of the standings (default:
     the event's bracket_size, else everyone). Seeded opposite: 1 v N, 2 v N-1,
     so the middle meets the middle; when the field isn't a power of two the
     top seeds get byes. Seeded from the standings as they stand now
-    (``live_standings``), never from Generate Scores' stored copy."""
+    (``live_standings``), never from Generate Scores' stored copy. Refused while
+    a Pool Play Match is unfinished, unless ``force`` (Staff said to go ahead)."""
     repo = EventRepository(mongo_client)
     event = await get_open_event(repo, event_id)
     if event.bracket_generated_at:
@@ -337,6 +361,8 @@ async def generate_bracket(
     match_repo = MatchRepository(mongo_client)
     existing = await match_repo.get_matches_by_event(event_id)
     swiss_matches = [m for m in existing if m.match_type == "swiss"]
+    if not force:
+        _require_pool_play_finished(swiss_matches)
     standings = await live_standings(mongo_client, event, swiss_matches)
     active = set(event.player_ids())
     seeds = [s["player"] for s in standings if s["player"] in active]
@@ -360,7 +386,7 @@ async def generate_bracket(
             "finals_rounds_per_match": finals,
         },
     )
-    await deal_onto_lanes(mongo_client, event)
+    await deal_new_matches(mongo_client, redis_client, event)
     logger.info("Generated bracket with %d matches for event %s", len(matches), event_id)
     return await match_repo.get_matches_by_event(event_id, match_type="bracket")
 

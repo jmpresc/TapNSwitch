@@ -143,6 +143,21 @@ def admin_cookies():
     return {"admin_session": ADMIN_TOKEN}
 
 
+def tv_snapshot(match_id="match", **changes):
+    """What the app publishes to a Lane (app/src/tvSnapshot.ts), with Round 1 under way."""
+    empty = [None] * 4
+    return {
+        "match_id": match_id, "event_id": None, "player1Name": "Ann", "player2Name": "Ben",
+        "leftName": "Ann", "rightName": "Ben",
+        "leftScores": [{"value": 3, "drop": False}, *empty], "rightScores": [None, *empty],
+        "totalRounds": 2, "displayRound": 1,
+        "roundRows": [{"round": 1, "t1": 3, "t2": 0, "status": "in-progress"},
+                      {"round": 2, "t1": None, "t2": None, "status": "pending"}],
+        "eventName": "Night", "gameWinner": None, "showTiebreak": False, "updatedAt": 1767225600000,
+        **changes,
+    }
+
+
 # --- Clients and the Lock ----------------------------------------------------
 
 def as_client(token, client_id):
@@ -155,7 +170,8 @@ def new_match(client, token):
     auth = as_client(token, "ipad-one")
     event_id = client.post("/event", json={"event_name": "Lock Event", "players": ["Alice", "Bob"]},
                            headers=auth).json()["event_id"]
-    body = {"event_id": event_id, "player_1_id": "player_1", "player_2_id": "player_2", "sequence": 1}
+    body = {"event_id": event_id, "player_1_id": "player_1", "player_2_id": "player_2", "sequence": 1,
+            "rounds_per_match": 2}
     return client.post("/match", json=body, headers=auth).json()["match_id"]
 
 

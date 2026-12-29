@@ -70,9 +70,9 @@ The admin panel's user page also sets the password (which signs the User out eve
 
 ## Lanes, lane TVs and the tournament board
 
-When a group is put on one or more arenas, its matches not yet started are dealt round those arenas' lanes in the order they will be played (group stage first, then the bracket round by round; late throwers' matches last). They are dealt again when the schedule changes (generation, late entries, the bracket) or the group moves; a match open on a device keeps its lane. Each lane therefore has a fixed queue, and "next on this lane" is the first match in it.
+When an Event is put on one or more Arenas, its Matches not yet started are dealt onto those Arenas' Lanes in the order they will be thrown (Pool Play first, then the Bracket round by round; Late Players' Matches last), each to the shortest Lane Queue, counting a Match being thrown. A dealt Match keeps its Lane when others are added (the next Swiss Round, late entrants, the Bracket); only the new ones are dealt. When the Event's Arenas change, all its waiting Matches are dealt again; a Match open on a Client keeps its Lane. Each Lane therefore has a fixed Lane Queue, and the first Match in it is On Deck.
 
-The scoring iPad publishes the live match to its lane with `PUT /tv/lane/{lane_id}`: the lane the match was dealt onto. A match without a lane (a casual game, or a group not yet on a color) is not published. A lane TV listens on `GET /tv/{lane_uuid}/stream` (server-sent events: the lane's state each time it changes, a keep-alive comment every 15 s, and `event: gone` once the link is replaced or the lane removed). `live` is null, and the TV shows "Waiting for match", when nothing is published or the score has not changed for the account's TV timeout. If a reverse proxy sits in front of the API, turn off response buffering for `/tv/` (the API sends `X-Accel-Buffering: no` for nginx).
+The scoring Client publishes the live match to its lane with `PUT /tv/lane/{lane_id}`: the lane the match was dealt onto. A match without a lane (a Casual Match, or one whose Event is not on an Arena yet) is not published. The body must be what the app sends (`app/models/tv.py`, matching `app/src/tvSnapshot.ts`): anything else is a 422, and over 32 kB a 413. A lane TV listens on `GET /tv/{lane_uuid}/stream` (server-sent events: the lane's state each time it changes, a keep-alive comment every 15 s, and `event: gone` once the link is replaced or the lane removed). `live` is null, and the TV shows "Waiting for match", when nothing is published or the score has not changed for the User's Lane TV timeout; the Board then stops showing that match as "now" too. `venue` is the venue name, or null when none is set: public payloads never carry the sign-in name or user id. If a reverse proxy sits in front of the API, turn off response buffering for `/tv/` (the API sends `X-Accel-Buffering: no` for nginx).
 
 `GET /event/{event_id}/board` (public, so anyone can open it on a phone) is the tournament board: each of the event's lanes with the match on it and the one on deck, plus standings (live from the scores until swiss scores are generated). The app shows it at `/#/board/{event_id}`.
 
@@ -82,11 +82,14 @@ Swiss is paired a round at a time, and every thrower plays once per round. `swis
 
 - `POST /event/{id}/swiss/generate` pairs round 1 at random. Matches carry their `swiss_round`, and the event its current `swiss_round`.
 - `POST /event/{id}/swiss/next-round` pairs the next round from the results, once every match of the current round is finished (409 before then unless `?force=true`, which a coach confirms in the app; and 409 once all rounds are paired). Matches left open stay playable and count once finished. Throwers with the same match record meet (winners against winners, 2-0 against 2-0); an odd one out meets the closest record, and rematches are avoided unless nothing else works. With an odd number of throwers, the lowest record without a bye yet gets one: a solo match against the ghost, which counts as a win. Pairing is only ever done when a coach asks.
-- A thrower added after play starts joins the round in progress (paired with the other new throwers, or a bye) and is paired normally from the next round.
+- A Player added to a Standard Event after play starts joins the Swiss Round in progress (paired with the other new Players, or a Ghost Match) and is paired normally from the next one.
+- A Tournament's Players are locked from the first Throw of Swiss Round 1 until `POST /event/{id}/swiss/scores`: adding, leaving early, removing and returning answer 409, and a Booking update adds no names. The first Throw sets `players_locked_at` before it is stored (deleting the only Throw clears it), and a roster write only applies while that and `standings_generated_at` are as it read them, so a Player can't be added alongside the first Throw. The Event returns the result as `players_locked`, and as `closed_to_new_players` (nobody new, for the rest of the Event). Pairing more Matches clears the generated scores, which locks the Players again.
+
+`POST /event/{id}/swiss/scores` and `POST /event/{id}/bracket/generate` answer 409 while a Pool Play Match is unfinished (Swiss or Round Robin), with `detail.unfinished` saying how many, unless `?force=true`.
 
 The bracket takes the top `bracket_size` of the standings (set on `POST /event`, or `players` on `POST /event/{id}/bracket/generate`; omitted: everyone), seeded opposite: 1 v N, 2 v N-1, middle v middle, with byes to the top seeds when the field isn't a power of two.
 
-Group-stage standings (swiss and round robin) rank by match wins (a bye is a win, a level match half), then rounds won, then the best single round, then total axe points, then strength of bracket (the opponents' match wins added up). Each standing carries `match_wins` and `strength`.
+Pool Play standings (Swiss and Round Robin) rank by match wins (a Ghost Match counts like any other, a level match half), then rounds won, then the best single round, then total axe points, then Strength of Schedule (the opponents' match wins added up, over finished Matches and counting Removed opponents). Each standing carries `match_wins` and `strength`.
 
 ## Event types
 
@@ -95,7 +98,7 @@ Everyday groups and tournaments run side by side in one deployment. Each event h
 | Behaviour | `standard` | `tournament` |
 |-----------|------------|--------------|
 | Default `pairing_style` (on creation, and for a stored event without one) | `round_robin` | `swiss` |
-| Lane (`arena_id`) on generated swiss/round-robin matches, including late entries | not set (`null`) | dealt round the event's lanes (`red-1`, `red-2`, ...) from its assigned arenas |
+| Lane (`arena_id`) on generated swiss/round-robin matches, including late entries | not set (`null`) | dealt onto the event's lanes (`red-1`, `red-2`, ...) from its assigned arenas |
 
 `PUT /event/{event_id}/type` with `{"event_type": "standard" | "tournament"}` changes the type and resets `pairing_style` to the new type's default; setting the current type changes nothing. It answers 404 for an unknown event, 423 once the event is finished, and 409 once the event has any match, or its group stage or bracket has been generated. The style can still be changed afterwards with `PUT /event/{event_id}/swiss-config`. The admin PATCH cannot change `event_type`, so that rule cannot be bypassed.
 
@@ -126,24 +129,24 @@ API docs (Swagger UI) will be available at `http://localhost:8000/`.
 Event
 └── Match (player_1 vs player_2, sequence number)
     └── Round
-        └── Throw (player, points, clutch_called, is_premier, is_drop)
+        └── Throw (player, points, clutch_called, is_drop)
 ```
 
-**Locking:** Events and matches can be locked by a user to prevent concurrent edits. A locked resource can only be modified by the user who locked it, or by an admin.
+**Locking:** Events and matches can be locked by a user to prevent concurrent edits. A Match is locked by a Client, not a User, and only that Client can change it until another takes it over. The Lock covers its Rounds and Throws. A Client that loses it while a Throw is being written gets a `423` naming the new holder, and the write is undone: MongoDB may be a standalone server without transactions, so the Lock is read again after the write (`app/services/throw_writes.py`). Each write stamps the Throw with a `write_id`, and only a Throw still carrying that stamp is undone, never one changed since. A Tie Breaker Throw is stored on its Match, so that write checks the Lock itself.
 
 **Finishing:** Once an event or match is marked finished, no new child records can be created under it.
 
-**Deleting:** `DELETE /event/{id}` also deletes the event's matches, their rounds, and its throws; `DELETE /match/{id}` also deletes the match's rounds and throws. The admin delete for `events` and `matches` does the same. Deleting a User in the admin panel signs them out everywhere and removes all their Events, their Matches outside any Event, their Floor and their Lane TV links. Admins can't delete their own User (`409`). A token whose User is gone or disabled is refused.
+**Deleting:** `DELETE /event/{id}` also deletes the event's matches, their rounds, and its throws; `DELETE /match/{id}` also deletes the match's rounds and throws. The admin delete for `events` and `matches` does the same. Deleting an Event first remembers its Bookings in `deleted_bookings` (User, `source` and Booking id), and a Sync or webhook ignores those (the webhook answers 202), so they don't create it again. Deleting a User in the admin panel signs them out everywhere and removes all their Events, their Matches outside any Event, their Floor and their Lane TV links. Admins can't delete their own User (`409`). A token whose User is gone or disabled is refused.
 
-**Rosters:** each thrower has a UUID (`roster[].player_id`) that matches, throws, `late_players` and standings refer to, so renaming moves no scores. `players` lists the names of active throwers. Events stored before this use the name as the id. Roster edits are versioned conditional updates, so two devices editing one roster cannot overwrite each other. Leaving early keeps a thrower in the standings; removing does not. Either way their unthrown group matches become solo matches for the opponent, and bracket opponents advance. Arena assignment (`PUT /event/{id}/arenas`) runs under a short Redis lock so two groups cannot claim the same arena.
+**Rosters:** each Player has a UUID (`roster[].player_id`) that matches, throws, `late_players` and standings refer to, so renaming moves no scores. `players` lists the names of active Players. Events stored before this use the name as the id. Roster edits are versioned conditional updates, so two Clients editing one roster cannot overwrite each other. Leaving early keeps a Player in the standings; removing does not. Either way their unthrown Pool Play Matches become Ghost Matches for the opponent, and bracket opponents advance. Arena assignment (`PUT /event/{id}/arenas`) runs under a short Redis lock so two Events cannot claim the same arena, and every deal of matches onto lanes runs under it too. Should the lock expire on a slow assignment, the write is still refused (409) if the Event moved or closed meanwhile, or if another open event has the arena: a unique index on open events' `owner` and `arena_ids` sees to that.
 
 ### How stored data changes
 
 Stored documents carry no schema version. A change to what is stored is handled in one of three ways:
 
 - **Startup migrations** (`app/bootstrap/`, called from `lifespan` in `app/main.py`) rewrite older documents: `migrate_owners.py`, `migrate_tie_breakers.py`, `remove_twin_rounds.py`. They run on every start, so each must be safe to repeat: it finds the documents still in the old form, and does nothing when there are none. What it can't decide it leaves alone and logs.
-- **Defaults on reading.** A field added later has a default in its model, or where it is read (`ruleset_or_default`), so an older document loads without being rewritten. A field no longer used, such as `venue_id` on Throws, is ignored on reading and not removed from the store.
-- **Expiry.** Events, Matches, Rounds and Throws are deleted a year after their `timestamp` by TTL indexes, so their older forms go away by themselves. Users, Floors and Lane TV links don't expire: code that reads those must cope with the oldest form until a migration rewrites it.
+- **Defaults on reading.** A field added later has a default in its model, or where it is read (`ruleset_or_default`), so an older document loads without being rewritten. A field no longer used, such as `venue_id` and `is_premier` on Throws or `is_locked` on Rounds, is ignored on reading and not removed from the store.
+- **Expiry.** Events, Matches, Rounds, Throws and the remembered Bookings of deleted Events are deleted a year after their `timestamp` by TTL indexes, so their older forms go away by themselves. Users, Floors and Lane TV links don't expire: code that reads those must cope with the oldest form until a migration rewrites it.
 
 Indexes are listed in `app/db/indexes.json` and created on every start (`app/db/indexes.py`). One that can't be built, because its definition changed or the data holds duplicates, is logged and skipped. An existing index is never changed or dropped; [deploy/README.md](../deploy/README.md#changing-an-index) has the steps to do that by hand.
 
@@ -169,14 +172,15 @@ Login expects `credentials` as a base64-encoded (UTF-8) `username:password` stri
 |---|---|---|---|
 | `POST` | `/event` | Yes | Create an event; optional `arena_ids` puts it on those colors at once (409, and nothing created, if one is taken); scoring options `tiebreakers` (on: a match level on rounds goes to big axe; off: the higher total wins, level totals tie, bracket matches still go to big axe), `out_of_reach` (off), `play_all_rounds` (on), `finals_rounds_per_match` (quarterfinals, semifinals and final) |
 | `GET` | `/event/{event_id}` | Yes | Get event by ID (owning account only) |
-| `DELETE` | `/event/{event_id}` | Yes | Delete event |
+| `DELETE` | `/event/{event_id}` | Yes | Delete an Event, open or closed, with everything in it; its Bookings are not imported again |
 | `POST` | `/event/{event_id}/lock` | Yes | Lock event |
 | `POST` | `/event/{event_id}/unlock` | Yes | Unlock event |
 | `POST` | `/event/{event_id}/finish` | Yes | Mark event as finished |
-| `POST` | `/event/{event_id}/player` | Yes | Add a thrower (or bring back one who left) |
+| `POST` | `/event/{event_id}/player` | Yes | Add a Player (or bring back one who left early). A Removed Player's name answers 409 with who was `removed` and their scores, unless `as_new` is true |
 | `PATCH` | `/event/{event_id}/player/{player_id}` | Yes | Rename a thrower |
 | `PUT` | `/event/{event_id}/player/{player_id}/late` | Yes | Mark late or arrived |
 | `POST` | `/event/{event_id}/player/{player_id}/leave` | Yes | Leave early |
+| `POST` | `/event/{event_id}/player/{player_id}/return` | Yes | Bring back a Player who left early or was Removed, with their scores |
 | `DELETE` | `/event/{event_id}/player/{player_id}` | Yes | Remove completely |
 | `PUT` | `/event/{event_id}/type` | Yes | Set the event type (`standard` or `tournament`); see [Event types](#event-types) |
 
@@ -190,7 +194,9 @@ Login expects `credentials` as a base64-encoded (UTF-8) `username:password` stri
 | `DELETE` | `/match/{match_id}` | Yes | Delete match |
 | `POST` | `/match/{match_id}/lock` | Yes | Lock match |
 | `POST` | `/match/{match_id}/unlock` | Yes | Unlock match |
-| `POST` | `/match/{match_id}/finish` | Yes | Mark match as finished |
+| `POST` | `/match/{match_id}/finish` | Yes | Mark match as finished; 409 until it is decided, by its Tie Breaker if it goes to one |
+| `POST` | `/match/{match_id}/reopen` | Yes | Reopen a finished match; 409 once a bracket winner has gone through |
+| `PUT` | `/match/{match_id}/tie-breaker/{throw_id}` | Yes | Replace a throw's score in the latest Tie Breaker attempt; 409 for an earlier attempt, 423 once the match is finished |
 
 ### Rounds — `/round`
 
@@ -200,17 +206,18 @@ Login expects `credentials` as a base64-encoded (UTF-8) `username:password` stri
 | `GET` | `/round/{round_id}` | No | Get round by ID |
 | `GET` | `/round/match/{match_id}` | No | List rounds for a match |
 | `DELETE` | `/round/{round_id}` | Yes | Delete round |
-| `POST` | `/round/{round_id}/lock` | Yes | Lock round |
-| `POST` | `/round/{round_id}/unlock` | Yes | Unlock round |
 
 ### Throws — `/throw`
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| `POST` | `/throw/submit` | Yes | Submit a throw |
+| `POST` | `/throw/submit` | Yes | Submit a throw. 409 if its Round isn't one of the Match's, 422 if its Player isn't (the Ghost is a Player of its Ghost Match) |
 | `GET` | `/throw/{throw_id}` | No | Get throw by ID |
 | `GET` | `/throw/search` | No | Search throws by player/round/match/event |
+| `PUT` | `/throw/{throw_id}` | Yes | Replace a throw's score |
 | `DELETE` | `/throw/{throw_id}` | Yes | Delete throw |
+
+Submitting, replacing or deleting a throw in a finished match recomputes its winner, or reopens it when the change leaves it needing a Tie Breaker.
 
 ### Venue and lanes
 
@@ -251,7 +258,7 @@ python create_admin_user.py --username admin --email admin@example.com
 ## Code Layout
 
 - `app/routes/` parses input, calls a service or repository, and turns errors into HTTP responses. Services raise the domain errors in `app/services/errors.py`; `app/routes/errors.py` maps them to status codes.
-- `app/services/` holds the logic: `tournament.py` (round robin pairing, standings, brackets), `swiss.py` (Swiss pairing a round at a time, match records, strength of bracket), `event_stages.py` (swiss schedule, late entries, standings and bracket for an event), `match_guards.py` (checks before scoring a match), `roster.py` and `roster_edits.py` (thrower edits and what they do to matches), `cascade.py` (deleting an event or match with its children), `lanes.py` (lane board, arena assignment, venue layout), `floors.py` (each account's floor and lane TV links), `lane_dealing.py` (dealing matches onto lanes), `access.py` (which account may touch an event), `lane_status.py` (live and next match per lane), `event_board.py` (tournament board), `checkfront_accounts.py` (per-account Checkfront credentials).
+- `app/services/` holds the logic: `tournament.py` (round robin pairing, standings, brackets), `swiss.py` (Swiss pairing a round at a time, match records, Strength of Schedule), `event_stages.py` (swiss schedule, late entries, standings and bracket for an event), `match_guards.py` (checks before scoring a match), `throw_writes.py` (writing a Throw, undone if the Lock is lost meanwhile), `roster.py` and `roster_edits.py` (Player edits and what they do to matches), `cascade.py` (deleting an event or match with its children), `lanes.py` (lane board, arena assignment, venue layout), `floors.py` (each User's Floor and lane TV links), `lane_dealing.py` (dealing matches onto lanes), `access.py` (which User may touch an event), `lane_status.py` (the live Match and the one On Deck per Lane), `event_board.py` (the Board), `checkfront_accounts.py` (per-User Checkfront credentials).
 - `app/repositories/` talks to MongoDB, one class per collection; `documents.py` is the single builder for new event and match documents. Floors and Lane TV links (`floors`, `lane_links`) have no repository: `app/services/floors.py` reads and writes both, because they change together.
 - `app/settings.py` reads the environment; `app/db/mongo.py` defines `DB_NAME`.
 
