@@ -197,7 +197,7 @@ _PATCH_ALLOWLIST: dict[str, set[str]] = {
     "events":  {"event_name", "start_timestamp", "is_locked", "locked_by", "locked_at", "is_finished", "finished_at"},
     "matches": {"event_id", "player_1_id", "player_2_id", "sequence", "is_locked", "locked_by", "locked_at", "is_finished", "finished_at"},
     "rounds":  {"match_id", "player_1_id", "player_2_id", "sequence", "is_locked", "locked_by", "locked_at"},
-    "throws":  {"match_id", "round_id", "player_id", "event_id", "venue_id", "points", "clutch_called", "is_premier", "is_drop", "timestamp"},
+    "throws":  {"match_id", "round_id", "player_id", "event_id", "points", "clutch_called", "is_premier", "is_drop", "timestamp"},
     # user_name is not editable: events and lanes belong to it
     # Events, floors and tokens refer to users by id, so the name can change
     "users":   {"user_name", "email", "venue_name"},
@@ -354,6 +354,14 @@ async def admin_create_throw(
     return JSONResponse(status_code=500, content={"detail": "Failed to submit throw"})
 
 
+async def _stored_doc(mongo_client, collection: str, doc_id: str) -> dict | None:
+    """The document as stored; a User's comes without its password hash."""
+    if collection == "users":
+        return await UserRepository(mongo_client).get_user_doc(doc_id)
+    db_collection = await mongo_client.get_collection(DB_NAME, collection)
+    return await db_collection.find_one({_COLLECTION_ID_FIELD[collection]: doc_id}, {"_id": 0})
+
+
 @router.patch("/{collection}/{doc_id}")
 async def patch_admin_doc(
     request: Request,
@@ -372,13 +380,12 @@ async def patch_admin_doc(
     if not body:
         return JSONResponse(status_code=400, content={"detail": "No fields to update"})
 
-    db_collection = await mongo_client.get_collection(DB_NAME, collection)
-    existing = await db_collection.find_one({id_field: doc_id}, {"_id": 0})
+    existing = await _stored_doc(mongo_client, collection, doc_id)
     if not existing:
         return JSONResponse(status_code=404, content={"detail": "Document not found"})
     if collection == "users" and "user_name" in body:
         name = str(body["user_name"] or "").strip()
-        clash = await db_collection.find_one({"user_name": name}, {"_id": 0, "user_id": 1})
+        clash = await UserRepository(mongo_client).get_user_doc_by_name(name)
         if not name or (clash and clash["user_id"] != doc_id):
             return JSONResponse(status_code=409, content={"detail": "That user name is taken"})
         body["user_name"] = name
@@ -391,6 +398,7 @@ async def patch_admin_doc(
             except ValueError:
                 pass
 
+    db_collection = await mongo_client.get_collection(DB_NAME, collection)
     result = await db_collection.update_one({id_field: doc_id}, {"$set": body})
     if result.matched_count == 0:
         return JSONResponse(status_code=404, content={"detail": "Document not found"})
@@ -437,10 +445,7 @@ async def get_admin_detail(
         )
 
     id_field = _COLLECTION_ID_FIELD[collection]
-    db_collection = await mongo_client.get_collection(DB_NAME, collection)
-    # Booking credentials are summarised by the user controls, never shown raw
-    exclude = {"_id": 0, "password_hash": 0, "checkfront": 0, "booking": 0} if collection == "users" else {"_id": 0}
-    doc = await db_collection.find_one({id_field: doc_id}, exclude)
+    doc = await _stored_doc(mongo_client, collection, doc_id)
 
     if not doc:
         return templates.TemplateResponse(
@@ -450,11 +455,14 @@ async def get_admin_detail(
             status_code=404,
         )
 
-    doc_js = {k: v.isoformat() if isinstance(v, datetime) else v for k, v in doc.items()}
-
-    context = {"doc": doc, "collection": collection, "doc_id": doc_id, "id_field": id_field, "doc_js": doc_js}
+    context = {"collection": collection, "doc_id": doc_id, "id_field": id_field}
     if collection == "users":
-        context["user_admin"] = await _user_admin_context(mongo_client, doc_id)
+        context["user_admin"] = await _user_admin_context(mongo_client, doc)
+        # Booking credentials are summarised by the user controls, never shown raw
+        doc = {k: v for k, v in doc.items() if k not in ("checkfront", "booking")}
+
+    context["doc"] = doc
+    context["doc_js"] = {k: v.isoformat() if isinstance(v, datetime) else v for k, v in doc.items()}
     return templates.TemplateResponse(request=request, name="admin/detail.html", context=context)
 
 
@@ -483,26 +491,26 @@ def _app_link(path: str) -> str:
     return f"{base}/#{path}" if base else f"/#{path}"
 
 
-async def _user_admin_context(mongo_client, user_id: str) -> dict:
+async def _user_admin_context(mongo_client, user_doc: dict) -> dict:
+    """The user controls' values, from the User's stored document ``user_doc``."""
     repo = UserRepository(mongo_client)
-    collection = await mongo_client.get_collection(DB_NAME, "users")
-    full = await collection.find_one({"user_id": user_id}, {"_id": 0, "password_hash": 0})
+    user_id = user_doc["user_id"]
     floor = await get_floor(mongo_client, user_id)
     links = [
         {"lane_id": lane.lane_id, "lane_uuid": lane.lane_uuid, "label": f"{arena.name} · {lane.label}"}
         for arena in floor.arenas for lane in arena.lanes
     ]
     return {
-        "user_name": full["user_name"],
-        "venue_name": full.get("venue_name") or "",
-        "is_admin": bool(full.get("is_admin")),
-        "disabled": bool(full.get("disabled")),
+        "user_name": user_doc["user_name"],
+        "venue_name": user_doc.get("venue_name") or "",
+        "is_admin": bool(user_doc.get("is_admin")),
+        "disabled": bool(user_doc.get("disabled")),
         "tv_idle_minutes": await tv_idle_minutes(mongo_client, user_id),
-        "checkfront": checkfront_accounts.summary(full),
-        "booking": booking_accounts.summary(full),
+        "checkfront": checkfront_accounts.summary(user_doc),
+        "booking": booking_accounts.summary(user_doc),
         "webhook_path": f"/integrations/checkfront/webhook/{user_id}",
         "lanes": [{**link, "url": _app_link(f"/tv/{link['lane_uuid']}")} for link in links],
-        "is_last_admin": bool(full.get("is_admin")) and await repo.count_active_admins() <= 1,
+        "is_last_admin": bool(user_doc.get("is_admin")) and await repo.count_active_admins() <= 1,
         "secrets_key_set": bool(get_settings().secrets_key),
     }
 
