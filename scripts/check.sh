@@ -4,6 +4,7 @@
 # Prints one line a step, and a step's output only when it fails. Every step
 # runs; exits 1 if any failed. The MongoDB tests get a throwaway container,
 # or use TEST_MONGODB_URI if it is set.
+# Building the two images needs Docker either way.
 set -uo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -81,6 +82,9 @@ step "API tests" api "$python" -m pytest -q
 step "app lint" app npm run lint
 step "app tests" app npm run test
 step "app type check and build" app npm run build
+# Build cache only: leaves no image behind
+step "API image" . docker build --output type=cacheonly api
+step "app image" . docker build --output type=cacheonly app
 
 if [ ${#failed[@]} -gt 0 ]; then
   echo "${#failed[@]} failed"
